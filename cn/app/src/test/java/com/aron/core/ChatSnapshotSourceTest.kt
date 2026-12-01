@@ -1,5 +1,6 @@
 package com.aron.core
 
+import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Msg
 import org.junit.Assert.assertEquals
@@ -34,5 +35,18 @@ class ChatSnapshotSourceTest {
     fun withSourceIsIdempotent() {
         val tagged = ChatSnapshot(null, emptyList()).withSource("com.twitter.android")
         assertEquals("com.twitter.android", tagged.withSource("com.twitter.android").sourcePkg)
+    }
+
+    @Test
+    fun withSourceKeepsTheScreenKind() {
+        // 帖子页标记丢了会被当成聊天页，提示词就回到「看最近对话」那套
+        val post = ChatSnapshot(null, emptyList(), kind = ChatKind.POST)
+            .withSource("com.twitter.android")
+        assertEquals(ChatKind.POST, post.kind)
+    }
+
+    @Test
+    fun defaultKindIsConversation() {
+        assertEquals(ChatKind.CHAT, ChatSnapshot(null, emptyList()).kind)
     }
 }

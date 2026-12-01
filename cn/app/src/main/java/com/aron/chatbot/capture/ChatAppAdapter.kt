@@ -4,6 +4,7 @@ import android.content.res.Resources
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import com.aron.chatbot.core.BubbleRect
+import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Msg
 
@@ -277,11 +278,119 @@ class FeishuAdapter : ChatAppAdapter {
             id.endsWith(":id/thread_subtitle_tv")
 }
 
+/**
+ * 这条 contentDescription 的形状像不像一条私信（"谁：正文"）。
+ *
+ * 只有分隔符还不够：帖子正文里也会出现冒号（"这件事的关键：协作方式"），
+ * 拿它当消息行的话，帖子页会被读成私信，然后整段正文变成「发件人：正文」。
+ * 私信的发送者标签是显示名或「你」——短，而且不会带句读。所以这里要求
+ * 分隔符前那段是短标签，长句子里的冒号不算。
+ */
+internal fun looksLikeDmSender(sender: String): Boolean {
+    val s = sender.trim()
+    if (s.isEmpty() || s.length > 24) return false
+    if (isGrokLabel(s)) return false
+    return s.none { it in "。！？!?，,；;：:" }
+}
+
+/**
+ * Grok 的入口标签（"Grok"、"问问 Grok"）。它跟私信的发送者标签长得一模一样，
+ * 而且 Grok 的回答面板里每一条都是「Grok：回答」，不挡掉的话整块面板会被读成
+ * 一段私信，写出来的回复就是在接 Grok 的话。
+ */
+private fun isGrokLabel(s: String): Boolean =
+    s.equals("Grok", true) || s.equals("GROK", true) ||
+        s.startsWith("Grok ", true) ||
+        (s.startsWith("问问", true) && s.contains("Grok", true)) ||
+        s.startsWith("Ask Grok", true)
+
 /** Trailing "8:11 上午" / "10:29 下午" / "8:11 AM" stamp X glues onto a message. */
 private val X_TAIL_TIME = Regex("""\d{1,2}[:：]\d{2}\s*(上午|下午|AM|PM|am|pm)?$""")
 
 /** X uses "。" as a field separator, so a message can end with a run of them. */
 private val X_TRAILING_DOTS = Regex("""。+$""")
+
+/** 作者标识：@handle（推特用户名的统一形态）。 */
+private val X_HANDLE = Regex("@[A-Za-z0-9_]{2,15}")
+
+/** 互动栏的数字（"1.2万"、"234"、"12K"）。 */
+private val X_PURE_NUMBER = Regex("""^[\d,.\s万kK]+$""")
+
+/** 时间戳（"10:29"、"10:29 · 2026年1月1日"）。 */
+private val X_TIME_ONLY = Regex("""^\d{1,2}[:：]\d{2}.*$""")
+
+/**
+ * 帖子页的工具条文案。帖子详情页里除正文之外还有一排按钮（回复 / 转推 /
+ * 喜欢…）和标题栏，它们同样是短文本，靠这个表挡在正文之外。
+ */
+private val X_UI_WORDS = listOf(
+    "回复", "Reply", "转推", "Repost", "引用", "Quote", "喜欢", "Like",
+    "书签", "Bookmark", "分享", "Share", "查看", "View", "更多", "More",
+    "关注", "Follow", "订阅", "Subscribe", "翻译", "Translate", "复制", "Copy",
+    "举报", "Report", "隐藏", "Hide", "播放", "Play", "推广", "Promoted",
+    "广告", "Ad", "帖子", "Post"
+)
+
+/** 一屏上读到的一条文本，带着它的屏幕纵坐标（用来判断在主贴区还是评论区）。 */
+internal data class PostText(val top: Int, val text: String)
+
+/** 帖子页挑出来的东西：作者（"名字 @handle"）和帖子正文。 */
+internal data class PostPick(val author: String?, val body: String)
+
+/**
+ * 从帖子详情页的一屏文本里挑出「主贴」。
+ *
+ * 分界线是回复输入框的顶边 [replyBoxTop]：帖子正文和它的互动按钮在上，
+ * 回复框和别人的回复在下。于是主贴区 = 上半屏、作者名之后、回复框之前。
+ * 正文取该区间里最长的一条——推特的正文是单个节点（长推文带换行也在同一个
+ * 节点里），而按钮、时间、计数都短。
+ *
+ * 作者名必须落在上半屏：滚到评论区时作者名已经滚出屏幕，屏幕上只剩下别人的
+ * 回复，那些话不是要回的对象，这时返回 null 让球标成认不出，而不是拿某条
+ * 回复当帖子去写评论。
+ */
+internal fun pickPost(items: List<PostText>, replyBoxTop: Int, screenHeight: Int): PostPick? {
+    val sorted = items.sortedBy { it.top }
+    val handle = sorted.firstOrNull {
+        it.top < screenHeight * 0.5 && it.text.length <= 60 && X_HANDLE.containsMatchIn(it.text)
+    } ?: return null
+    val body = sorted
+        .filter { it.top > handle.top && it.top < replyBoxTop }
+        .filter { looksLikePostBody(it.text) }
+        .maxByOrNull { it.text.length }?.text
+        ?: return null
+    return PostPick(handle.text.trim(), body.trim())
+}
+
+/** 像不像帖子正文：不是按钮文案、不是纯数字、不是时间戳、不是 Grok 面板。 */
+private fun looksLikePostBody(text: String): Boolean {
+    val s = text.trim()
+    if (s.length < 2) return false
+    if (X_PURE_NUMBER.matches(s) || X_TIME_ONLY.matches(s)) return false
+    if (isGrokPanel(s)) return false
+    if (s.length <= 16 && X_UI_WORDS.any { s == it || s.startsWith(it) }) return false
+    return true
+}
+
+/**
+ * 推特自己的 Grok 面板文案（入口按钮、回答、加载中的提示）。
+ *
+ * 面板和帖子正文在节点树里长得一样：都是一段长文本，位置也落在作者名和回复框
+ * 之间，所以正文挑选规则挑到它时，写出来的评论其实是在接 Grok 的话。这里按
+ * 开头几个词挡掉——面板文案是固定的，帖子正文很少正好这么开头。
+ */
+private fun isGrokPanel(text: String): Boolean {
+    val s = text.trim()
+    if (s.equals("Grok", true) || s.equals("GROK", true)) return true
+    return X_GROK_PANEL_WORDS.any { s.startsWith(it, ignoreCase = true) }
+}
+
+private val X_GROK_PANEL_WORDS = listOf(
+    "Grok 正在", "Grok正在", "Grok 的回答", "Grok的回答", "Grok 说", "Grok说",
+    "Grok 分析", "Grok分析", "Grok 搜索", "Grok搜索", "Grok 生成", "Grok生成",
+    "Grok 总结", "Grok总结", "Grok 可以", "Grok 无法", "Grok 认为", "Grok认为",
+    "问问 Grok", "问问Grok", "Ask Grok"
+)
 
 /**
  * Split one X DM row's contentDescription into (sender, body).
@@ -321,20 +430,26 @@ private fun parseXDesc(desc: String): Pair<String, String>? {
 }
 
 /**
- * X / Twitter (com.twitter.android) direct messages. Verified on X 12.25.2 /
- * Xiaomi 14 (1200x2670), Chinese system language.
+ * X / Twitter (com.twitter.android). Two screens share one activity, and they
+ * are read by two different rules:
  *
- * The DM thread is Compose UI: each message is a bare `android.view.View` with
- * NO resource-id, full screen width and empty text — the whole message lives in
+ * **DM thread** (verified on X 12.25.2 / Xiaomi 14, 1200x2670, Chinese system
+ * language). Compose UI: each message is a bare `android.view.View` with NO
+ * resource-id, full screen width and empty text — the whole message lives in
  * contentDescription ("All-In：重新写了一个😂。10:29 下午。"). The date divider is a
  * TextView with no "：", so filtering on class + full width + a separator keeps
  * it out. An attachment row ("All-In：附加的帖子。。") nests the quoted post's own
  * TextViews; we only take the row View's own desc, never its children.
  *
- * Every screen runs under the same MainActivity, so "are we in a DM thread" can
- * only be answered by the tree: a thread has the message EditText, the DM list
- * does not. The list's rows look similar but read
- * "All-In, @all_in_2026, 你这个说的就是那…", so ", @" is an extra guard.
+ * **Post detail** (a tweet on top, other people's replies below). No
+ * "sender：body" rows at all, so it is read by [extractPost]: only the post
+ * itself — the author and the body above the reply box — and never the replies.
+ * The user replies to the post, not to the comment section.
+ *
+ * Every screen runs under the same MainActivity, so "which one is this" can
+ * only be answered by the tree. A DM thread has "sender：body" rows; the DM list
+ * has neither (its rows read "All-In, @all_in_2026, …", hence the ", @" guard);
+ * a post has a reply EditText but no rows at all.
  *
  * Side comes from the sender label ("你" / "You"), not geometry — every row is
  * full width no matter who spoke.
@@ -373,7 +488,9 @@ class XAdapter : ChatAppAdapter {
                 if (b.left == 0 && b.right == width) {
                     if (desc.contains('：') || desc.contains(": ")) hasMessageRowShape = true
                     val parsed = parseXDesc(desc)
-                    if (parsed != null) {
+                    // 发送者标签不像人名的行（长句子里带冒号的帖子正文）不算消息行，
+                    // 否则帖子页会被读成私信。
+                    if (parsed != null && looksLikeDmSender(parsed.first)) {
                         rows.add(Row(b.top, parsed.first, parsed.second))
                         if (b.top < firstRowTop) firstRowTop = b.top
                     }
@@ -392,9 +509,21 @@ class XAdapter : ChatAppAdapter {
         // would otherwise have counted as "hasInput".
         if (hasNewDmMarker || (sawListHeading && rows.isEmpty())) return null
 
-        // 帖子详情页：没有「发件人：正文」那种行，正文和评论是普通 TextView。
-        // 先试帖子页，读到了就直接返回；读不到再按私信页规则走。
-        extractPost(root, res)?.let { return it }
+        // 私信线程：只要有「谁：正文」那种行，这一屏就是私信，先按私信返回。
+        // 以前这里把整页先交给帖子页规则，私信的每一行都被当成「帖子 + 回复」，
+        // 提示词里因此塞满「名字：内容」，我/对方的区分也丢了。
+        if (rows.isNotEmpty()) {
+            rows.sortBy { it.top }
+            val title = findTitleInActionBar(root, firstRowTop, width, res, 0.15, 0.85)
+            val msgs = rows.map {
+                Msg(if (it.sender == "你" || it.sender == "You") "me" else "other", it.text)
+            }
+            return ChatSnapshot(title, msgs, kind = ChatKind.DM)
+        }
+
+        // 不是私信，再试帖子详情页。挂着「私信」占位的新会话不走这条路：
+        // 那一屏没有「谁：正文」的行，名字栏里也没有 @handle，帖子规则本来也认不出。
+        if (!hasDmLabel) extractPost(root, res)?.let { return it }
 
         // A chat window needs BOTH an input box AND something that only a
         // thread has: an actual message-row shape, or the "私信" placeholder an
@@ -402,75 +531,56 @@ class XAdapter : ChatAppAdapter {
         // so hasInput alone used to misfire OCR fallback on the DM list.
         if (!hasInput || !(hasMessageRowShape || hasDmLabel)) return null
 
-        // X left-aligns the thread title (x≈300..443 of 1200), so widen the
-        // shared helper's "roughly centered" band for this app.
-        val title = findTitleInActionBar(root, firstRowTop, width, res, 0.15, 0.85)
         // In a DM thread but no rows parsed → empty snapshot (OCR fallback cue).
-        if (rows.isEmpty()) return ChatSnapshot(title, emptyList())
-        rows.sortBy { it.top }
-        val msgs = rows.map { Msg(if (it.sender == "你" || it.sender == "You") "me" else "other", it.text) }
-        return ChatSnapshot(title, msgs)
+        val title = findTitleInActionBar(root, firstRowTop, width, res, 0.15, 0.85)
+        return ChatSnapshot(title, emptyList(), kind = ChatKind.DM)
     }
 
     /**
-     * 帖子详情页：读主贴正文 + 作者 + 屏幕上已加载的回复。
+     * 帖子详情页：只读主贴正文和作者，评论区一概不读。
      *
-     * 帖子页的回复框也是 EditText，所以「有输入框」本身不区分私信和帖子——
-     * 真正区分的是内容形态：帖子页有长段正文的 TextView，没有「谁：说了什么」的行。
+     * 用户要的是「看这条帖子，写一条回复」：帖子是对象，下面的回复是别人的话，
+     * 不该拿来做上下文，更不该混进去当正文。所以这里只挑主贴区（上半屏、作者名
+     * 之后、回复框之前）最长的那一条，[pickPost] 里有完整规则。
      *
-     * 返回 null = 这一屏不像帖子页（交回私信逻辑处理）。
+     * 返回 null = 这一屏不是「帖子 + 回复框」的样子（交回私信逻辑 / 认不出）。
      */
     private fun extractPost(root: AccessibilityNodeInfo, res: Resources): ChatSnapshot? {
-        val width = res.displayMetrics.widthPixels
-        val bodies = ArrayList<Pair<Int, String>>()   // top to text
-        var author: String? = null
+        val height = res.displayMetrics.heightPixels
+        val items = ArrayList<PostText>()
+        // 同一条文本可能既挂 text 又挂 contentDescription，按坐标+文本去重。
+        val seen = HashSet<String>()
         var hasReplyBox = false
-        var guard = 0
+        var replyBoxTop = Int.MAX_VALUE
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.addLast(root)
+        var guard = 0
         while (stack.isNotEmpty() && guard < 6000) {
             guard++
             val node = stack.removeLast()
             val cls = node.className?.toString()
-            if (node.isEditable || cls == "android.widget.EditText") hasReplyBox = true
+            if (node.isEditable || cls == "android.widget.EditText") {
+                hasReplyBox = true
+                val b = Rect(); node.getBoundsInScreen(b)
+                // 键盘弹起、滚到评论区时输入框可能不在屏上（bounds 全 0）：
+                // 那种坐标不能当分界线，留着 MAX 让正文取到整屏。
+                if (b.top > 0 && b.top < replyBoxTop) replyBoxTop = b.top
+            }
             val label = (node.text?.toString() ?: node.contentDescription?.toString())?.trim()
             if (!label.isNullOrBlank()) {
-                // 作者：@handle 或 "名字 @handle" 形态，取第一次出现的
-                if (author == null) {
-                    val m = X_HANDLE.find(label)
-                    if (m != null && m.range.first <= 40) author = label.take(60)
-                }
                 val b = Rect(); node.getBoundsInScreen(b)
-                // 正文：够长、不是按钮文案、不是纯时间/数字
-                val looksLikeBody = label.length >= 8 &&
-                    !label.contains("回复") && !label.startsWith("Reply") &&
-                    !label.contains("转推") && !label.contains("喜欢") &&
-                    !label.contains("查看") && !label.contains("更多") &&
-                    !X_PURE_NUMBER.matches(label) && !X_TIME_ONLY.matches(label)
-                if (looksLikeBody) bodies.add(b.top to label)
+                if (seen.add("${b.top}|$label")) items.add(PostText(b.top, label))
             }
             for (i in node.childCount - 1 downTo 0) node.getChild(i)?.let { stack.addLast(it) }
         }
-        if (!hasReplyBox || bodies.isEmpty()) return null
-        bodies.sortBy { it.first }
-        // 去重（同一个节点可能既 text 又 contentDescription）
-        val seen = LinkedHashSet<String>()
-        val texts = bodies.map { it.second }.filter { seen.add(it) }
-        if (texts.size < 2) return null   // 只有一条还算不上「帖子 + 回复」
-        // 第一条当主贴，其余当已有回复：统一塞进 messages，下游一视同仁
-        val msgs = ArrayList<Msg>()
-        msgs.add(Msg("other", texts.first()))
-        texts.drop(1).take(8).forEach { msgs.add(Msg("other", it)) }
-        val t = author ?: findTitleInActionBar(root, Int.MAX_VALUE, width, res, 0.1, 0.9)
-        return ChatSnapshot(t, msgs)
+        if (!hasReplyBox) return null
+        val pick = pickPost(items, replyBoxTop, height) ?: return null
+        // 标题只留 @handle。作者名那一行通常还挂着相对时间（"All-In @all_in_2026 · 2小时"），
+        // 那个会随时间变，拿整行当会话标题的话，同一条帖子每次读出来都像换了个人，
+        // 会话令牌跟着作废，缓存也命中不了——表现就是「一直重新生成」。
+        val handle = X_HANDLE.find(pick.author.orEmpty())?.value ?: pick.author
+        return ChatSnapshot(handle, listOf(Msg("other", pick.body)), kind = ChatKind.POST)
     }
 
     private data class Row(val top: Int, val sender: String, val text: String)
-
-    companion object {
-        /** 作者标识：@handle（推特用户名的统一形态）。 */
-        private val X_HANDLE = Regex("@[A-Za-z0-9_]{2,15}")
-        private val X_PURE_NUMBER = Regex("""^[\d,.\s万kK]+$""")
-        private val X_TIME_ONLY = Regex("""^\d{1,2}[:：]\d{2}.*$""")
-    }
 }

@@ -37,6 +37,21 @@ class JevClient(prefs: Prefs) {
         return judgeClient.rank(snapshot, relationship, candidates, ctx)
     }
 
+    /**
+     * 只写候选、不排序。排序本身是另一趟模型调用，推特直填用不上——
+     * 它不显示卡片、也不显示概率，直接填第一条，多打一次接口只是多花钱、
+     * 多一次超时的机会。
+     */
+    fun draftOnly(
+        snapshot: ChatSnapshot,
+        relationship: String,
+        ctx: ChatContext? = null,
+        count: Int = 3,
+        avoid: List<String> = emptyList()
+    ): List<RankedReply> =
+        replyClient.draft(snapshot, relationship, ctx, count, avoid)
+            .map { RankedReply(it, 1.0) }
+
     /** Judge + replies, sequential. Used by the settings connectivity test. */
     fun analyze(snapshot: ChatSnapshot, relationship: String, ctx: ChatContext? = null): Analysis {
         val a = judge(snapshot, relationship, ctx)

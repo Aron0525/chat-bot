@@ -100,4 +100,18 @@ class GuardedInputWriterTest {
         assertEquals("reply", f.input.text)
         assertEquals(listOf(true), f.results)
     }
+
+    /**
+     * 一进来就找不到输入框（Compose 把输入框换了一茬、或者这屏其实没有输入框）
+     * 必须回一句 false：以前是静默 return，用户点了「填入」什么都没发生，
+     * 连剪贴板兜底都不给——看起来就是按钮坏了。
+     */
+    @Test fun missingInputStillReportsFailure() {
+        val f = Fixture()
+        f.session.observe(f.b)
+        f.writer.fill("reply")
+        f.drain()
+        assertTrue(f.writes.isEmpty())
+        assertEquals(listOf(false), f.results)
+    }
 }

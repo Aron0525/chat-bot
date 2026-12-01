@@ -52,6 +52,9 @@ object QuickFillSession {
     /** 当前条目的文本（球上做提示用），没有就是 null。 */
     fun currentText(): String? = candidates.getOrNull(index)
 
+    /** 这一轮的全部候选，按生成顺序。「换一条」时当「别重复」的参考。 */
+    fun all(): List<String> = candidates
+
     /** 当前是第几条 / 共几条；没开始是 0 / 0。 */
     fun position(): Pair<Int, Int> = (index + 1) to candidates.size
 

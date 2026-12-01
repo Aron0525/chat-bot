@@ -58,6 +58,9 @@ class OverlayController(private val ctx: Context) {
     private var lp: WindowManager.LayoutParams? = null
     private var mode: Mode? = null
 
+    /** 键盘顶边的屏幕 y（服务报过来的）；null = 键盘不在。见 [setBottomLimit]。 */
+    private var bottomLimit: Int? = null
+
     // Card views (null while the card is not built).
     private var cardView: LinearLayout? = null
     private var riskPill: TextView? = null
@@ -86,6 +89,12 @@ class OverlayController(private val ctx: Context) {
      * quickAnalysisPending）。不放的后果是球看着能点、点了却永远没反应。
      */
     var onGiveUp: (() -> Unit)? = null
+
+    /** 长按菜单 → 「换一条回复」：同一页重写一条（只推特直填用）。 */
+    var onRedraft: (() -> Unit)? = null
+
+    /** 现在这个页面适不适合「换一条回复」；false 时菜单里不出现这一项。 */
+    var canRedraft: (() -> Boolean)? = null
 
     // ---- what the card currently shows (survives hide(); cleared by resetForNewConversation)
     private var app: String? = null
@@ -164,12 +173,35 @@ class OverlayController(private val ctx: Context) {
         if (m == Mode.BUBBLE) {
             r.addView(buildBubble())
             params.x = if (prefs.bubbleX in 0..(screenW - dp(52))) prefs.bubbleX else dp(8)
-            params.y = if (prefs.bubbleY >= 0) prefs.bubbleY else dp(150)
+            // 位置永远留在键盘上面：键盘一出来，下半截的触摸全归它，球停在那儿就点不动。
+            val wanted = if (prefs.bubbleY >= 0) prefs.bubbleY else dp(150)
+            params.y = wanted.coerceIn(dp(8), maxBubbleY())
         } else {
             r.addView(buildCard())
             placeCard(params)
         }
         updateLayout()
+    }
+
+    /** 球能停的最低位置：键盘顶边（没有键盘就用屏幕底边）再往上留一颗球。 */
+    private fun maxBubbleY(): Int = ((bottomLimit ?: screenH) - dp(52) - dp(8)).coerceAtLeast(dp(8))
+
+    /**
+     * 键盘顶边（屏幕 y）。服务每次事件都会报一次，null = 键盘不在。
+     *
+     * 悬浮球和键盘是两个窗口，键盘压住的那一片触摸都归键盘——球看着还在，
+     * 点下去却没反应。所以键盘一出来就把球挪到它上面，用户下次点得到。
+     */
+    fun setBottomLimit(y: Int?) {
+        if (bottomLimit == y) return
+        bottomLimit = y
+        val p = lp ?: return
+        if (mode != Mode.BUBBLE) return
+        val max = maxBubbleY()
+        if (p.y > max) {
+            p.y = max
+            updateLayout()
+        }
     }
 
     private fun placeCard(params: WindowManager.LayoutParams) {
@@ -207,7 +239,14 @@ class OverlayController(private val ctx: Context) {
         }
         bubbleView = b
         applyBubbleState()
-        attachDrag(b, widthPx = { dp(52) }, onTap = { onManualAnalyze?.invoke() }) { x, y -> prefs.bubbleX = x; prefs.bubbleY = y }
+        attachDrag(
+            b, widthPx = { dp(52) }, maxY = { maxBubbleY() },
+            onTap = { onManualAnalyze?.invoke() }
+        ) { x, y ->
+            // 存位置时按当时的天花板收一下，键盘下次弹出来球也不会被压住。
+            prefs.bubbleX = x
+            prefs.bubbleY = y.coerceAtMost(maxBubbleY())
+        }
         return b
     }
 
@@ -306,7 +345,13 @@ class OverlayController(private val ctx: Context) {
     // ---------------------------------------------------------------- gestures
 
     /** Drag anywhere, tap, or long-press for the menu. [onDrop] gets the final position. */
-    private fun attachDrag(v: View, widthPx: () -> Int, onTap: () -> Unit, onDrop: (Int, Int) -> Unit) {
+    private fun attachDrag(
+        v: View,
+        widthPx: () -> Int,
+        maxY: () -> Int = { screenH - dp(120) },
+        onTap: () -> Unit,
+        onDrop: (Int, Int) -> Unit
+    ) {
         var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f
         var moved = false; var longFired = false
         val longPress = Runnable { if (!moved) { longFired = true; showMenu(dp(48)) } }
@@ -324,7 +369,7 @@ class OverlayController(private val ctx: Context) {
                     if (moved) {
                         // Keep clear of the side edges: the extreme edge is MIUI's back-gesture zone.
                         p.x = (startX + dx).coerceIn(dp(4), maxOf(dp(4), screenW - widthPx() - dp(4)))
-                        p.y = (startY + dy).coerceIn(dp(24), screenH - dp(120))
+                        p.y = (startY + dy).coerceIn(dp(24), maxOf(dp(24), maxY()))
                         updateLayout()
                     }
                     true
@@ -353,6 +398,10 @@ class OverlayController(private val ctx: Context) {
             elevation = dp(8).toFloat()
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = FrameLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = top }
+        }
+        // 推特直填：点球只填不再请求模型，想要另一条走这里（唯一会重写同一页的入口）。
+        if (canRedraft?.invoke() == true) {
+            menu.addView(menuItem("换一条回复") { dismissMenu(); onRedraft?.invoke() })
         }
         menu.addView(menuItem("截屏识别一次") { dismissMenu(); onOcrCapture?.invoke() })
         menu.addView(menuItem("把当前会话存为联系人") { dismissMenu(); onSaveContact?.invoke() })

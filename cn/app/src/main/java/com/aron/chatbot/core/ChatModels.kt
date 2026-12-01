@@ -2,8 +2,24 @@ package com.aron.chatbot.core
 
 import android.graphics.Rect
 
+/** 推特包名。提示词分流、直填、页面身份都以它为准。 */
+const val X_PACKAGE = "com.twitter.android"
+
 /** One captured chat bubble. side is "me" (right) or "other" (left). */
 data class Msg(val side: String, val text: String)
+
+/**
+ * 这一屏是什么形态，决定回复怎么写。
+ *
+ * [CHAT] 和 [DM] 是对话：回复要接住对方的话，看最近几条。
+ * [POST] 是推特的帖子详情页：上面一条帖子，下面是别人的回复——回复只依据
+ * 帖子正文写一条，评论区不看（那是别人的话，不是要回的对象）。
+ */
+enum class ChatKind {
+    CHAT,
+    DM,
+    POST
+}
 
 /**
  * A bubble the node tree can locate but not read (Feishu draws its message text
@@ -30,7 +46,9 @@ data class ChatSnapshot(
     val bubbleRects: List<BubbleRect> = emptyList(),
     val note: String? = null,
     /** 这份快照从哪个 App 读来的；提示词要按 App 分流时用（推特走评论那套）。 */
-    val sourcePkg: String? = null
+    val sourcePkg: String? = null,
+    /** 这一屏的形态：对话 / 推特私信 / 推特帖子页。默认按对话处理。 */
+    val kind: ChatKind = ChatKind.CHAT
 ) {
     val latestFrom: String? get() = messages.lastOrNull()?.side
 
@@ -41,6 +59,30 @@ data class ChatSnapshot(
     /** 这个快照来自哪个 App；提示词按 App 分流时用。 */
     fun withSource(pkg: String?): ChatSnapshot = copy(sourcePkg = pkg)
 }
+
+/**
+ * 「这一屏是推特的哪一页」，只推特需要，其他 App 返回 null。
+ *
+ * 推特所有页面都跑在同一个 Activity、同一个 window 里，光靠「包名 + 窗口 + 标题」
+ * 认不出换页：同一个作者的两条帖子标题一模一样（都是 @handle），从 A 帖翻到 B 帖，
+ * 会话身份没变，缓存和令牌就都沿用上一帖的——回复是给上一条帖子写的，或者在填的
+ * 时候才发现不对，回一句「页面变了」。
+ *
+ * 所以帖子页把正文开头也算进身份里，私信页用标题（私信标题就是对方名字）。
+ * 只取正文开头的非空白字符：换行、缩进、后面的尾巴（翻译、引用、平台补的
+ * 「显示更多」）变了都不该算换了一页——算错换页的代价是白花一次接口。
+ */
+fun xPageKey(pkg: String?, snapshot: ChatSnapshot): String? {
+    if (pkg != X_PACKAGE) return null
+    if (snapshot.kind != ChatKind.POST) return "dm|" + (snapshot.title ?: "")
+    val head = snapshot.messages.firstOrNull()?.text.orEmpty()
+        .filterNot { it.isWhitespace() }
+        .take(POST_KEY_CHARS)
+    return "post|" + (snapshot.title ?: "") + "|" + head
+}
+
+/** 正文取多少个字符当身份：够区分两条帖子，又不被展开/截断影响。 */
+private const val POST_KEY_CHARS = 48
 
 /** Jev's judgment result for one snapshot, plus the ranked candidate replies. */
 data class Analysis(

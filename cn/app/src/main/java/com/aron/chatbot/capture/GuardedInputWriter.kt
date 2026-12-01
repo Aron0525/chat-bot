@@ -15,7 +15,9 @@ internal class GuardedInputWriter(
     }
 
     fun fill(text: String) {
-        val input = resolve() ?: return
+        // 一进来就找不到输入框也要回一句：静默 return 的后果是用户点了「填入」
+        // 什么都没发生，连剪贴板兜底都没有。
+        val input = resolve() ?: run { complete(false); return }
         input.setText(text)
         later(150) checkFirst@{
             val fresh = resolve() ?: return@checkFirst

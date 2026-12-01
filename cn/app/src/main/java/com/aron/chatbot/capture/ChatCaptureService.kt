@@ -16,10 +16,14 @@ import com.aron.chatbot.capture.ocr.MlKitOcr
 import com.aron.chatbot.capture.ocr.OcrLine
 import com.aron.chatbot.capture.ocr.ScreenCapture
 import com.aron.chatbot.core.BubbleRect
+import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Msg
 import com.aron.chatbot.core.Prefs
 import com.aron.chatbot.core.QuickFillSession
+import com.aron.chatbot.core.RankedReply
+import com.aron.chatbot.core.X_PACKAGE
+import com.aron.chatbot.core.xPageKey
 import com.aron.chatbot.core.kb.ContextBuilder
 import com.aron.chatbot.core.kb.KbStore
 import com.aron.chatbot.jev.JevClient
@@ -90,6 +94,8 @@ open class ChatCaptureService : AccessibilityService() {
 
     /** 直填模式下有一轮分析在飞：期间再点球只提示，不重复烧 token。 */
     private var quickAnalysisPending = false
+    /** 这一轮直填是什么时候开始的（[SystemClock.elapsedRealtime]）：只用来判「卡住了没有」。 */
+    private var quickRoundAt = 0L
     /** 最近一次认出来的会话标题，暂时读不到时用来保住卡片内容。 */
     private var lastKnownTitle: String? = null
     /** 读不到聊天页的重试计数：Compose 页面经常晚一两帧才有输入框。 */
@@ -202,6 +208,25 @@ open class ChatCaptureService : AccessibilityService() {
         return raw
     }
 
+    /**
+     * 键盘顶边在屏幕上的 y；键盘没出来返回 null。
+     *
+     * 球是悬浮窗，键盘是另一个窗口，键盘一出来就把屏幕下半截的触摸全吃掉：
+     * 球停在那片区域时看着还在，点下去却全落在键盘上——这就是「有时候点不了」
+     * 里最常见的一种。拿到这条界线，球会自己挪到键盘上面去。
+     */
+    private fun imeTopPx(): Int? {
+        val wins = windows ?: return null
+        val ime = wins.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
+        val b = Rect()
+        return runCatching { ime.getBoundsInScreen(b) }.getOrNull()
+            ?.let { if (b.height() > 0) b.top else null }
+    }
+
+    /** 前台是不是推特。键盘抢走 root 时退回上一次抓到的包名。 */
+    private fun looksLikeX(): Boolean =
+        (activeRoot()?.packageName?.toString() ?: activePkg ?: foregroundPkg) == X_PKG
+
     /** Read the live target, never the previous chat's cached/stabilized title. */
     private fun targetFor(root: AccessibilityNodeInfo): ConversationSession.Target? {
         val pkg = root.packageName?.toString() ?: return null
@@ -209,26 +234,32 @@ open class ChatCaptureService : AccessibilityService() {
             pkg.contains("launcher", true) || pkg == "com.miui.home") return null
         val adapter = adapters[pkg]
         var messagesSignature: String? = null
+        var pageKey: String? = null
         val title = if (adapter != null) {
             val snapshot = adapter.extract(root, resources) ?: return null
             messagesSignature = snapshot.takeIf { it.messages.isNotEmpty() }?.signature()
+            // 推特认页靠这个：同一个 Activity 里换了一条帖子，标题可能完全一样。
+            pageKey = xPageKey(pkg, snapshot)
             // A loading/unknown title cannot prove which conversation is open —
             // unless the SAME app+window already has a known one: animated
             // headers swap in skeleton/transient titles for a beat (#68), and
             // unbinding the session there killed in-flight analyses. Keep the
-            // previously verified title instead.
+            // previously verified title (and page key) instead.
             val fresh = snapshot.title?.takeUnless { isTransientTitle(it) }
             if (fresh != null) fresh
             else {
                 val known = session.target
                 if (known != null && known.pkg == pkg && known.windowId == root.windowId &&
-                    !known.title.isNullOrBlank()) known.title else return null
+                    !known.title.isNullOrBlank()) {
+                    pageKey = known.pageKey
+                    known.title
+                } else return null
             }
         } else {
             findTitleInActionBar(root, Int.MAX_VALUE, resources.displayMetrics.widthPixels,
                 resources, 0.15, 0.85)
         }
-        return ConversationSession.Target(pkg, root.windowId, title, messagesSignature)
+        return ConversationSession.Target(pkg, root.windowId, title, messagesSignature, pageKey)
     }
 
     private fun isCurrent(token: ConversationSession.Token): Boolean {
@@ -241,7 +272,9 @@ open class ChatCaptureService : AccessibilityService() {
         if (live != null && (!live.sameConversation(token.target) ||
             !prefs.isAllowed(currentSnapshot?.title ?: live.title))) {
             leaveConversation()
-            overlay?.hide()
+            // 推特直填只有这一颗球：页面换了也不能把球收走，否则用户没东西可点，
+            // 只能退出重进。球留着，标成「认得出」，下次点按新页面重新写。
+            if (quickMode && live.pkg == X_PKG) overlay?.showIdle(null) else overlay?.hide()
             return false
         }
         return true
@@ -299,14 +332,11 @@ open class ChatCaptureService : AccessibilityService() {
         overlay = OverlayController(this)
         // 只有一颗球了：绿球（一键直填）已停用，直填模式也走这颗球，见 quickTap()
         // 手动点面板：认得出就分析，认不出就把原因说清楚（不再静默短路）。
-        overlay?.onManualAnalyze = {
-            // 直填模式 + 推特：点球 = 一键直填；其它情况点球 = 打开分析面板。
-            // 前台包名用 activeRoot() 判：键盘弹出时输入法会抢走
-            // rootInActiveWindow，直接用它会把推特误判成别的应用、走错分支。
-            if (quickMode && activeRoot()?.packageName?.toString() == X_PKG) quickTap()
-            else analyzeOnDemand()
-        }
+        overlay?.onManualAnalyze = { onBubbleTap() }
         overlay?.onRegenerate = { regenerateReplies() }
+        // 直填模式下唯一会再请求一次模型的动作：长按球 → 换一条。（见 quickTap）
+        overlay?.onRedraft = { redraftQuick() }
+        overlay?.canRedraft = { quickMode && looksLikeX() }
         // 面板 40 秒放弃一轮时把「分析中」的旗子一起放下，否则卡片/球看着
         // 能点，点了却因 analyzing 卡在 true 而永远没反应。
         overlay?.onGiveUp = {
@@ -376,6 +406,7 @@ open class ChatCaptureService : AccessibilityService() {
             val fg = activeRoot()?.packageName?.toString()
             // 直填球跟着前台走（离开推特就收走）
             syncBubble(fg)
+            overlay?.setBottomLimit(imeTopPx())
             // Blocked apps: never read/screenshot/OCR/fill there, only show the
             // one-time "not supported" notice and stop. Checked before the
             // generic no-adapter branch.
@@ -417,6 +448,8 @@ open class ChatCaptureService : AccessibilityService() {
         val pkg = root.packageName?.toString()
         // 唯一那颗球跟着前台走：可用的第三方应用上都摆着，桌面/自己/屏蔽应用上不摆
         syncBubble(pkg)
+        // 键盘弹出来会把球压在下面，那一片的触摸都归键盘，球就点不动了。
+        overlay?.setBottomLimit(imeTopPx())
         // Blocked apps — no tree read, no screenshot, no OCR, no fill. A
         // content-changed / scrolled event there only re-shows the one-time
         // notice (deduped); it must never reach an adapter or the OCR path.
@@ -592,6 +625,7 @@ open class ChatCaptureService : AccessibilityService() {
             isBlocked(pkgs) -> "这个应用被主动屏蔽了"
             pkgs == packageName -> "你现在在 App 自己的界面里"
             pkgs !in adapters -> "「${appName(pkgs)}」还没适配，长按球选「截屏识别一次」试试"
+            pkgs == X_PKG -> "这一屏读不到内容：帖子页滑回顶部，私信要点进具体对话"
             else -> "这一屏不像聊天窗口，进到具体对话里再点"
         }
     }
@@ -640,7 +674,8 @@ open class ChatCaptureService : AccessibilityService() {
         val pkgs = root?.packageName?.toString()
         val why = when {
             !prefs.enabled -> "助手已关闭，去设置里重新打开"
-            !prefs.hasKey() -> "还没填判断接口的密钥，去设置里填"
+            // 推特直填用不到判断接口，只要回复接口有密钥就算配好了。
+            !canDraftReply() -> "还没填接口的密钥，去设置里填"
             root == null -> "读不到当前窗口，请重新打开聊天界面"
             isBlocked(pkgs) -> "这个应用被主动屏蔽了（微信、Soul 不在支持范围）"
             pkgs == packageName || pkgs == "com.android.systemui" ||
@@ -651,7 +686,11 @@ open class ChatCaptureService : AccessibilityService() {
                 val adapter = adapters[pkgs]
                 val snap = adapter?.extract(root!!, resources)
                 when {
-                    snap == null -> "这一屏不像聊天窗口（可能是列表页、设置页），请进到具体对话里"
+                    snap == null -> if (pkgs == X_PKG) {
+                        "这一屏读不到内容：帖子页把帖子滑回顶部，私信要点进具体对话再点"
+                    } else {
+                        "这一屏不像聊天窗口（可能是列表页、设置页），请进到具体对话里"
+                    }
                     !prefs.isAllowed(snap.title) -> "这个会话不在白名单里，去设置里加上它的标题"
                     snap.messages.isEmpty() -> "在聊天里，但读不到消息文字（可能要开 OCR 兜底）"
                     else -> "刚刚没读到，稍微动一下屏幕再试"
@@ -693,10 +732,10 @@ open class ChatCaptureService : AccessibilityService() {
     }
 
     /** 手动入口：先抓，抓不到给人话；抓到就按当前模式走。 */
-    private fun analyzeOnDemand() {
+    private fun analyzeOnDemand(preset: ChatSnapshot? = null) {
         // 每次点击都现抓一次，抓不到再退回缓存：旧快照可能来自上一屏，
         // 点了会拿着别的会话去分析，或者被会话校验静默拦下（点了没反应）。
-        val snapshot = captureNow() ?: currentSnapshot
+        val snapshot = preset ?: captureNow() ?: currentSnapshot
         if (snapshot == null) {
             // 认不出的时候不要只丢一句「没认出」——把具体原因说清楚
             markReadable(false, currentUnreadableReason())
@@ -713,15 +752,47 @@ open class ChatCaptureService : AccessibilityService() {
         runAnalysis()
     }
 
+    /** 手动点击后正在补读一帧：连点时只算一次，不叠加。 */
+    private var tapRetryPending = false
+
     /**
-     * 直填球被点：已经有一轮候选就换下一条，否则开始新一轮（分析 → 排第一 → 直接填）。
-     * 三条点完回到第 1 条，不重新生成（按定稿）。
+     * 点球。先按这一屏抓一次，抓到什么就按什么走：推特直填，其它开分析卡片。
+     *
+     * 以前这里用 activeRoot() 的包名判断走哪条路，而键盘弹出时它可能落到输入法
+     * 窗口上（windows 列表偶尔拿不到应用窗口），于是点球被当成「别的 App」，
+     * 既没填也没卡片——用户看到的就是「有时候点不了」。
+     * 现在判断依据是抓到的那一屏本身，跟前台窗口是谁无关。
      */
-    private fun quickTap() {
+    private fun onBubbleTap() {
+        val snapshot = captureNow() ?: currentSnapshot
+        if (snapshot != null) { dispatchTap(snapshot); return }
+        if (tapRetryPending) return
+        // 刚切页的那一两帧里节点树常常还没铺好，读一次是空的。
+        // 手动点击不该像自动路径那样立刻报「认不出」，补读一次再说。
+        tapRetryPending = true
+        main.postDelayed({
+            tapRetryPending = false
+            dispatchTap(captureNow() ?: currentSnapshot)
+        }, 260)
+    }
+
+    private fun dispatchTap(snapshot: ChatSnapshot?) {
+        if (quickMode && snapshot?.sourcePkg == X_PKG) quickTap(snapshot) else analyzeOnDemand(snapshot)
+    }
+
+    /**
+     * 直填球被点。三条规则（只推特）：
+     * 1. 这一屏已经有候选 → 直接填下一条，不再请求模型；
+     * 2. 帖子页只有一条 → 再点填回同一条，不会为了「换一条」再打一次接口；
+     *   真要换，长按球选「换一条回复」；
+     * 3. 换了页面 / 第一次点 → 才发一次请求，回来直接填。
+     */
+    private fun quickTap(snapshotIn: ChatSnapshot?) {
         if (!prefs.enabled) { overlay?.toast("助手已关闭"); return }
-        if (analyzing || quickAnalysisPending) { overlay?.toast("正在分析，稍等一下"); return }
-        if (!prefs.hasKey()) { overlay?.toast("还没填判断接口的密钥，去设置里填"); return }
-        val snapshot = captureNow()
+        if (quickBusy()) { overlay?.toast("正在分析，稍等一下"); return }
+        // 推特直填只走回复接口，判断那一路的密钥没填也该能用。
+        if (!canDraftReply()) { overlay?.toast("还没填回复接口的密钥，去设置里填"); return }
+        val snapshot = snapshotIn ?: captureNow()
         if (snapshot == null) {
             // 认不出：球标灰，再把原因说清楚（和卡片模式点灰球同一套话）
             markReadable(false, currentUnreadableReason())
@@ -736,40 +807,91 @@ open class ChatCaptureService : AccessibilityService() {
         markReadable(true)
         val sig = QuickFillSession.signatureOf(snapshot)
         if (QuickFillSession.matches(sig)) {
-            val next = QuickFillSession.next()
-            if (next != null) {
-                val (text, i, total) = next
-                overlay?.setBubbleLabel(label(i, total))
-                // 会话令牌拿不到时不能悄悄 return——先把进度字样撤掉再说一声
-                val token = session.token()
-                if (token == null) {
-                    overlay?.setBubbleLabel(null)
-                    overlay?.toast("会话状态丢了，再点一次试试")
-                    return
-                }
-                fillInput(token, text, "已填入第 $i/$total 条，发送还是你点")
+            val token = session.token()
+            if (token == null) { overlay?.toast("会话状态丢了，再点一次试试"); return }
+            val next = QuickFillSession.next() ?: return
+            val (text, i, total) = next
+            // 输入框里已经是这一条：不再写一遍，也不去请求模型。
+            if (inputFor(token)?.text?.toString() == text) {
+                overlay?.toast(
+                    if (total <= 1) "输入框里已经是这条了，长按球可以换一条"
+                    else "已经是第 $i/$total 条了，再点换下一条"
+                )
                 return
             }
+            overlay?.setBubbleLabel(label(i, total))
+            fillInput(
+                token, text,
+                if (total <= 1) "已填入，发送是你点" else "已填入第 $i/$total 条，发送还是你点"
+            )
+            return
         }
-        // 新一轮：分析完再填，期间别让用户连点烧 token
+        // 这一屏还没有候选（第一次点，或者刚换了一页）：发一次请求，回来直接填。
+        // 期间别让用户连点烧 token。
         QuickFillSession.clear()
         pendingSnapshot = snapshot
         quickAnalysisPending = true
-        // 分析中：球保持当前状态
+        quickRoundAt = SystemClock.elapsedRealtime()
         runAnalysis(quick = sig)
     }
 
-    /** 球上的极简状态：`①/③`。 */
-    private fun label(i: Int, total: Int): String = "$i/$total"
+    /**
+     * 长按球 → 「换一条回复」。同一个页面重写一条，旧的那条作为「别重复」的参考。
+     *
+     * 这是推特直填里唯一会为「同一页」再请求一次模型的动作：点球本身永远不重写，
+     * 所以想要不同的一条得自己长按——反过来说，模型不会再自己一直写下去。
+     */
+    private fun redraftQuick() {
+        if (!prefs.enabled) { overlay?.toast("助手已关闭"); return }
+        if (!quickMode) { overlay?.toast("先在设置里切到「一键直填」再用"); return }
+        if (quickBusy()) { overlay?.toast("正在分析，稍等一下"); return }
+        if (!canDraftReply()) { overlay?.toast("还没填回复接口的密钥，去设置里填"); return }
+        val snapshot = captureNow()
+        if (snapshot == null) {
+            markReadable(false, currentUnreadableReason())
+            explainUnreadable()
+            return
+        }
+        if (snapshot.sourcePkg != X_PKG) { overlay?.toast("换一条只在推特上生效"); return }
+        val avoid = QuickFillSession.all()
+        QuickFillSession.clear()
+        pendingSnapshot = snapshot
+        quickAnalysisPending = true
+        quickRoundAt = SystemClock.elapsedRealtime()
+        runAnalysis(quick = QuickFillSession.signatureOf(snapshot), avoid = avoid)
+    }
+
+    /**
+     * 有一轮在飞，而且没卡住。超过 [QUICK_STUCK_MS] 就自己把旗子放下——
+     * 旗子漏放的后果是球永远回「正在分析，稍等一下」，看起来就是点了没反应。
+     */
+    private fun quickBusy(): Boolean {
+        if (!analyzing && !quickAnalysisPending) return false
+        val age = SystemClock.elapsedRealtime() - quickRoundAt
+        if (age < QUICK_STUCK_MS) return true
+        Log.w(TAG, "quick round stuck ${age}ms, releasing flags")
+        analyzing = false
+        quickAnalysisPending = false
+        analysisTasks.forEach { it.cancel(true) }
+        analysisTasks.clear()
+        return false
+    }
+
+    /** 回复接口配了就能写（判断接口是卡片那一路的，直填用不到）。 */
+    private fun canDraftReply(): Boolean = prefs.effectiveReplyKey().isNotBlank()
+
+    /** 球上的极简状态：`①/③`；只有一条时不占地方，回到 CB。 */
+    private fun label(i: Int, total: Int): String? = if (total <= 1) null else "$i/$total"
 
     /** 直填模式分析完成：把候选存成这一轮，直接把第 1 条填进去。 */
     private fun quickFillStart(
         token: ConversationSession.Token,
-        ranked: List<com.aron.chatbot.core.RankedReply>,
+        ranked: List<RankedReply>,
         error: String?,
         sig: String
     ) {
         quickAnalysisPending = false
+        quickRoundAt = 0L
         if (error != null || ranked.isEmpty()) {
             // 没烧出候选：进度字样清掉，球回到认得出的蓝色
             overlay?.setReadState(OverlayController.ReadState.READY)
@@ -780,7 +902,11 @@ open class ChatCaptureService : AccessibilityService() {
         val next = QuickFillSession.next() ?: return
         val (text, i, total) = next
         overlay?.setBubbleLabel(label(i, total))
-        fillInput(token, text, "已填入第 $i/$total 条，发送还是你点")
+        fillInput(
+            token, text,
+            if (total <= 1) "已填入，发送是你点；要换一条长按球"
+            else "已填入第 $i/$total 条，发送还是你点"
+        )
     }
 
     /** "换一组" / 重试: redraft the candidates only; the judgment on the card stays. */
@@ -796,7 +922,8 @@ open class ChatCaptureService : AccessibilityService() {
         val client = JevClient(prefs)
         val rel = prefs.relationship
         val ctx = lastCtx
-        val count = prefs.candidateCount
+        // 帖子页只有一条，重生成也还是一条。
+        val count = if (snapshot.kind == ChatKind.POST) 1 else prefs.candidateCount
         submitAnalysis {
             var replyError: String? = null
             val ranked = try {
@@ -851,9 +978,13 @@ open class ChatCaptureService : AccessibilityService() {
 
     /**
      * [quick] 非空 = 「一键直填」那一套发起的分析：不碰卡片、不弹候选，
-     * 排名回来直接填第 1 条（见 [quickFillStart]）。null = 原来的卡片流程。
+     * 写好一条直接填（见 [quickFillStart]）。null = 原来的卡片流程。
+     *
+     * 推特直填只打一次接口：判断/排序那一轮是给卡片用的，直填既不显示卡片、
+     * 帖子页也只有一条候选，多打一次只是多花钱、多一次超时提示。
+     * [avoid] 只在「换一条回复」时带一条，防止换出来还是同一句。
      */
-    private fun runAnalysis(quick: String? = null) {
+    private fun runAnalysis(quick: String? = null, avoid: List<String> = emptyList()) {
         val snapshot = pendingSnapshot ?: return
         if (analyzing || destroyed || !prefs.enabled) {
             // A lost round used to strand analyzing=true here forever, with
@@ -862,6 +993,8 @@ open class ChatCaptureService : AccessibilityService() {
             quickAnalysisPending = false
             return
         }
+        val fromX = snapshot.sourcePkg == X_PKG
+        val quickX = quick != null && fromX
         val previous = session.token() ?: run {
             quickAnalysisPending = false
             if (quick == null) overlay?.showError("会话状态丢了，再点一次试试")
@@ -870,30 +1003,35 @@ open class ChatCaptureService : AccessibilityService() {
         }
         if (!isCurrent(previous)) {
             quickAnalysisPending = false
-            if (quick == null) overlay?.showError("会话刚变过，再点一次试试")
-            else overlay?.toast("会话刚变过，再点一次试试")
+            if (quick == null) overlay?.showError("页面刚换过，再点一次试试")
+            else overlay?.toast("页面刚换过，再点一次试试")
             return
         }
-        if (!prefs.hasKey()) {
+        if (!(if (quickX) canDraftReply() else prefs.hasKey())) {
             quickAnalysisPending = false
             if (quick == null) overlay?.showError("未设置判断接口密钥，去设置里填")
-            else overlay?.toast("还没填判断接口的密钥，去设置里填")
+            else overlay?.toast("还没填接口的密钥，去设置里填")
             return
         }
         val token = session.begin() ?: run { quickAnalysisPending = false; return }
         analyzing = true
+        if (quickRoundAt == 0L) quickRoundAt = SystemClock.elapsedRealtime()
         val round = ++roundSeq
         if (quick == null) {
             overlay?.beginRound()
             overlay?.setNote(snapshot.note)
         }
-        val count = prefs.candidateCount
+        val count = if (snapshot.kind == ChatKind.POST) 1 else prefs.candidateCount
         val client = JevClient(prefs)
         val rel = prefs.relationship
         submitAnalysis {
             // 知识库组装也压一个上限：它卡死的话整轮永远不会结束，
             // 球就一直「正在分析」。
-            val ctx = try {
+            //
+            // 推特一律不拼知识库：帖子互不相干，私信也只是当场这一屏的内容，
+            // 没有「记住上一次」这回事；而且它会把这一屏写进历史，
+            // 下一轮回复就跟着上一轮走——那正是「回复是连续的」的来源。
+            val ctx = if (fromX || snapshot.kind == ChatKind.POST) null else try {
                 withHardTimeout(CTX_TIMEOUT_MS, "知识库上下文") {
                     ContextBuilder.build(this, snapshot, token.target.pkg, prefs)
                 }
@@ -910,7 +1048,8 @@ open class ChatCaptureService : AccessibilityService() {
                 lastAnalyzed = snapshot
                 lastCtx = ctx
                 if (quick == null) overlay?.setContextInfo(ctx?.notes?.size ?: 0, ctx?.history?.size ?: 0)
-                var remaining = 2
+                // 推特直填没有判断这一路：只等回复那一份回来。
+                var remaining = if (quickX) 1 else 2
                 fun completed() {
                     remaining--
                     // 只有「当前这轮」的收尾才能放旗子：旧轮迟到的 completed
@@ -920,7 +1059,7 @@ open class ChatCaptureService : AccessibilityService() {
                         analysisTasks.clear()
                     }
                 }
-                submitAnalysis {
+                if (!quickX) submitAnalysis {
                     val judgment = try {
                         withHardTimeout(JUDGE_TIMEOUT_MS, "判断接口") { client.judge(snapshot, rel, ctx) }
                     } catch (e: Exception) {
@@ -953,7 +1092,9 @@ open class ChatCaptureService : AccessibilityService() {
                     val t0 = SystemClock.elapsedRealtime()
                     val ranked = try {
                         withHardTimeout(REPLY_TIMEOUT_MS, "回复接口") {
-                            client.draftAndRank(snapshot, rel, ctx, count)
+                            // 推特直填：不排序（排序要再打一次判断接口）。
+                            if (quickX) client.draftOnly(snapshot, rel, null, count, avoid)
+                            else client.draftAndRank(snapshot, rel, ctx, count, avoid)
                         }
                     } catch (e: Exception) {
                         replyError = replyErrorText(e)
@@ -1200,7 +1341,11 @@ open class ChatCaptureService : AccessibilityService() {
         // 填输入框时键盘往往开着——rootInActiveWindow 可能落在输入法上，
         // 会把「目标输入框不存在」误判成找不到输入框（走了剪贴板兜底）。
         val root = activeRoot() ?: return null
-        if (targetFor(root) != token.target) return null
+        // 比「是不是同一页」，不是数据类全等：Target 里还挂着消息指纹，
+        // 屏幕上多一条消息它就不相等了，输入框明明在也会被判成找不到，
+        // 每次都退到剪贴板——看起来就是「点了填不进去」。
+        val live = targetFor(root) ?: return null
+        if (!live.sameConversation(token.target)) return null
         val input = when (token.target.pkg) {
             "com.tencent.mobileqq" -> root.findAccessibilityNodeInfosByViewId("com.tencent.mobileqq:id/input").firstOrNull()
             "com.ss.android.lark" -> root.findAccessibilityNodeInfosByViewId("com.ss.android.lark:id/kb_rich_text_content").firstOrNull()
@@ -1227,11 +1372,22 @@ open class ChatCaptureService : AccessibilityService() {
         okMsg: String = "已填入，确认后自己发送"
     ) {
         fun finish(ok: Boolean) {
-            if (!isCurrent(token)) return
+            if (!isCurrent(token)) {
+                // 没填上而且页面已经换了：说清是页面换了，别让人以为是没点到。
+                if (!ok) {
+                    overlay?.toast("页面已经换了，这条没有填入")
+                    QuickFillSession.clear()
+                }
+                return
+            }
             if (ok) overlay?.toast(okMsg)
             else { copyToClipboard(text); overlay?.toast("已复制，长按输入框粘贴") }
         }
-        if (!isCurrent(token)) { overlay?.toast("会话已变化，请重新分析后填入"); return }
+        if (!isCurrent(token)) {
+            QuickFillSession.clear()
+            overlay?.toast("页面已经换了，再点一次球按当前页面写")
+            return
+        }
         if (inputFor(token) == null) { finish(false); return }
         GuardedInputWriter(
             resolve = {
@@ -1297,6 +1453,8 @@ open class ChatCaptureService : AccessibilityService() {
         overlay?.onSaveContact = null
         overlay?.onOcrCapture = null
         overlay?.onGiveUp = null
+        overlay?.onRedraft = null
+        overlay?.canRedraft = null
         overlay?.hide()
         overlay = null
         QuickFillSession.clear()
@@ -1307,7 +1465,12 @@ open class ChatCaptureService : AccessibilityService() {
         private const val TAG = "CHATBOT"
 
         /** 推特包名：「一键直填」只对这一个 App 生效。 */
-        private const val X_PKG = "com.twitter.android"
+        private const val X_PKG = X_PACKAGE
+
+        /** 一轮直填最多占着旗子多久。一轮里最慢的接口是 30 秒硬上限，
+         *  留出余量后还没收尾，说明这轮已经丢了——旗子自己放下，
+         *  否则球永远回「正在分析，稍等一下」，用户以为点不动。 */
+        private const val QUICK_STUCK_MS = 45_000L
 
         /** Hard ceiling on one round's judge/reply HTTP. HttpURLConnection bounds
          *  connect/read per attempt but NOT DNS resolution, so a wedged lookup

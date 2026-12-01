@@ -1,5 +1,6 @@
 package com.aron.chatbot.jev
 
+import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Prefs
 import com.aron.chatbot.core.kb.ChatContext
@@ -18,6 +19,10 @@ class ReplyClient(private val prefs: Prefs) {
      * person's latest message (English chats get English replies). [avoid] holds
      * replies already shown for this chat ("换一组"), which the model must not repeat.
      *
+     * 推特是个例外：只看这一屏——帖子页只看帖子正文、只要一条；私信看这一屏的对话。
+     * 两条都不拼知识库、不拼历史，帖子之间互不相干，那儿没有「记住上一次」这回事。
+     * 见 [CommentPrompts.postSystem]。
+     *
      * @param ctx D-stage knowledge context. When present its background and
      *        history are prepended to the prompt with an instruction to stay
      *        consistent with them and invent nothing beyond them.
@@ -29,28 +34,42 @@ class ReplyClient(private val prefs: Prefs) {
         count: Int = 3,
         avoid: List<String> = emptyList()
     ): List<String> {
-        val n = count.coerceIn(1, 3)
+        val fromX = snapshot.sourcePkg == X_PKG
+        // 推特帖子页：一个帖子只要一条回复，候选条数设置对它不生效。
+        val isPost = fromX && snapshot.kind == ChatKind.POST
+        val n = if (isPost) 1 else count.coerceIn(1, 3)
         val convo = snapshot.messages.takeLast(10).joinToString("\n") {
             (if (it.side == "me") "我" else "对方") + "：" + it.text
         }
-        // 提示词两套，按来源分流：「其他」App 走原来的聊天提示词（看最近对话），
-        // 推特走「按内容写评论」那套——按整页内容分析，不做「只看最后一句」的截取。
-        val isX = snapshot.sourcePkg == "com.twitter.android"
-        val sys = if (isX) CommentPrompts.system(prefs.replyStyle, n) else
-            "你是即时通讯回复助手。只输出一个 JSON 数组，含且仅含 $n 条候选回复文本，" +
-            (if (n > 1) "各条策略要有区别（例如：一条稳妥承接、一条给具体行动或承诺、一条简短低姿态）。"
-             else "给出最稳妥、最自然的一条。") +
-            "回复语言跟随对方最近一条消息：对方用英文就用自然的英文回复，用中文就用中文回复。" +
-            "每条不超过 40 字（英文不超过 30 个单词），口语、自然、像真人在聊天软件里发消息。不要解释，不要加引号以外的内容，直接输出 JSON 数组。"
-        val user = if (isX) {
-            // 推特：整页内容都给出去——第一条是页面主内容（帖子正文 / 对话开头），
-            // 其余是页面上的回复 / 后续消息。按整页分析，不做只看最后一句的截取。
-            val main = snapshot.messages.firstOrNull()?.text ?: ""
-            val surroundings = snapshot.messages.drop(1).map { it.text }
-            knowledgeBlock(relationship, ctx) +
+        // 提示词按屏分流：帖子页只看帖子正文写一条；推特私信看整段对话；
+        // 其他 App 走原来的聊天提示词（看最近对话）。
+        val sys = when {
+            isPost -> CommentPrompts.postSystem(prefs.replyStyle)
+            fromX -> CommentPrompts.system(prefs.replyStyle, n)
+            else ->
+                "你是即时通讯回复助手。只输出一个 JSON 数组，含且仅含 $n 条候选回复文本，" +
+                (if (n > 1) "各条策略要有区别（例如：一条稳妥承接、一条给具体行动或承诺、一条简短低姿态）。"
+                 else "给出最稳妥、最自然的一条。") +
+                "回复语言跟随对方最近一条消息：对方用英文就用自然的英文回复，用中文就用中文回复。" +
+                "每条不超过 40 字（英文不超过 30 个单词），口语、自然、像真人在聊天软件里发消息。不要解释，不要加引号以外的内容，直接输出 JSON 数组。"
+        }
+        val user = when {
+            // 帖子页只给帖子正文：评论区不给（那是别人的话），也不拼知识库
+            // ——帖子之间互不相干，没有「记忆」这回事。
+            isPost -> CommentPrompts.postUser(
+                snapshot.title,
+                snapshot.messages.firstOrNull()?.text ?: "",
+                avoid
+            )
+            // 推特私信：整段对话都给出去，不做只看最后一条的截取。
+            // 这里也不拼知识库——和帖子页同一条规矩：推特只按这一屏的内容写，
+            // 不带着以前的背景和历史，回复才不会被拉成连续的一段。
+            fromX -> {
+                val main = snapshot.messages.firstOrNull()?.text ?: ""
+                val surroundings = snapshot.messages.drop(1).map { it.text }
                 CommentPrompts.user(main, snapshot.title, surroundings, n, avoid)
-        } else {
-            knowledgeBlock(relationship, ctx) +
+            }
+            else -> knowledgeBlock(relationship, ctx) +
                 "关系：$relationship\n\n最近对话：\n$convo\n\n" +
                 (if (avoid.isEmpty()) "" else
                     "下面这些回复已经给过，不要重复，也不要只是换个说法：\n" + avoid.joinToString("\n") { "- $it" } + "\n\n") +
@@ -127,5 +146,10 @@ class ReplyClient(private val prefs: Prefs) {
         return content.split("\n").map { it.trim().trimStart('-', '*', '1', '2', '3', '.', ' ', '"').trimEnd('"', ',') }
             .filter { it.isNotBlank() && it != "[" && it != "]" }
             .take(n)
+    }
+
+    private companion object {
+        /** 推特包名：帖子页/私信页的提示词分流全靠它。 */
+        const val X_PKG = "com.twitter.android"
     }
 }

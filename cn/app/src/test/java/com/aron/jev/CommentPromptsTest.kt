@@ -89,9 +89,9 @@ class CommentPromptsTest {
     }
 
     @Test
-    fun systemAnalyzesTheWholePageNotTheLastLine() {
+    fun systemAnalyzesTheWholeConversationNotTheLastLine() {
         val s = CommentPrompts.system(CommentPrompts.STYLE_ALL, 3)
-        // 推特按整页分析（帖子正文 + 屏幕上的回复 / 整段对话）
+        // 私信页按整段对话分析（帖子页走 postSystem，只给正文）
         assertTrue(s, s.contains("整个页面的内容"))
         // 「只看最后一句 / 最近一条消息」那套聊天措辞不能混进推特提示词
         assertFalse(s, s.contains("最后一句"))
@@ -108,9 +108,52 @@ class CommentPromptsTest {
             n = 2,
             avoid = emptyList()
         )
-        // 页面上的每条内容都给出去，不做只看最后一条的截取
+        // 私信页：整段对话都给出去，不做只看最后一条的截取
         assertTrue(u, u.contains("回复一"))
         assertTrue(u, u.contains("回复二"))
         assertTrue(u, u.contains("回复三"))
+    }
+
+    // --- 帖子页：一条帖子一条回复，评论区不看 ---------------------------------
+
+    @Test
+    fun postSystemAsksForExactlyOneComment() {
+        val s = CommentPrompts.postSystem(CommentPrompts.STYLE_ALL)
+        assertTrue(s, s.contains("含且仅含 1 条"))
+        assertTrue(s, s.contains("只写一条"))
+        // 必须明说别看评论区，否则模型会顺着别人的回复往下接
+        assertTrue(s, s.contains("评论区"))
+    }
+
+    @Test
+    fun postSystemKeepsTheOpinionRequirement() {
+        val s = CommentPrompts.postSystem(CommentPrompts.STYLE_OPINION)
+        assertTrue(s, s.contains("对帖子的具体内容有回应"))
+        assertTrue(s, s.contains("表达你自己的观点"))
+        assertTrue(s, s.contains("语言跟随原文"))
+    }
+
+    @Test
+    fun eachStyleStillChangesThePostPrompt() {
+        val texts = CommentPrompts.STYLES.map { CommentPrompts.postSystem(it.first) }.toSet()
+        assertTrue("styles collapsed into fewer variants", texts.size == CommentPrompts.STYLES.size)
+    }
+
+    @Test
+    fun postUserCarriesOnlyThePost() {
+        val u = CommentPrompts.postUser("某人 @someone", "远程办公效率更高还是更低", emptyList())
+        assertTrue(u, u.contains("作者：某人 @someone"))
+        assertTrue(u, u.contains("帖子："))
+        assertTrue(u, u.contains("远程办公效率更高还是更低"))
+        assertTrue(u, u.contains("请给出 1 条评论"))
+        // 评论区的一句话都不能进提示词
+        assertFalse(u, u.contains("已有回复"))
+    }
+
+    @Test
+    fun postUserCarriesAvoidOnlyForRegeneration() {
+        val u = CommentPrompts.postUser(null, "帖子正文", listOf("上一轮那条"))
+        assertTrue(u, u.contains("上一轮那条"))
+        assertTrue(u, u.contains("再写一条"))
     }
 }

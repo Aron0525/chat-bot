@@ -353,7 +353,11 @@ class SettingsActivity : AppCompatActivity() {
         card2.addView(label("候选回复条数"))
         var pickedCount = prefs.candidateCount
         card2.addView(pills(listOf("1 条", "2 条", "3 条"), pickedCount - 1) { pickedCount = it + 1 })
-        card2.addView(text("只要 1 条时不做排序，出得更快；不满意可以在卡片里点「换一组」。", 11f, sub))
+        card2.addView(text(
+            "只要 1 条时不做排序，出得更快；不满意可以在卡片里点「换一组」。\n" +
+                "推特帖子页固定只出 1 条评论——看帖子正文写一条，不参考下面的回复；" +
+                "推特一律不拼知识库和历史，每一条都只按当前这一屏写。",
+            11f, sub))
 
         // --- 填入方式（两套方案，切换用）---
         card2.addView(label("填入方式"))
@@ -361,8 +365,9 @@ class SettingsActivity : AppCompatActivity() {
         card2.addView(pills(listOf("点选候选", "一键直填（仅推特）"), pickedMode) { pickedMode = it })
         card2.addView(text(
             "点选候选：卡片里列 3 条，你点哪条填哪条（原来的方式）。\n" +
-                "一键直填：推特聊天界面旁边多一个小绿球，点一下直接分析并把第 1 条填进输入框，" +
-                "不满意再点换成下一条，第 3 条之后回到第 1 条。两种方式都不会替你发送。",
+                "一键直填：推特上只有一颗蓝色的球，点一下把这一屏的回复写出来填进输入框。" +
+                "同一个页面再点不会重新生成——帖子页填回同一条，私信依次换下一条；" +
+                "想重写，长按球选「换一条回复」。两种方式都不会替你发送。",
             11f, sub))
 
         // --- 回复风格（推特按内容写评论时用）---
@@ -372,7 +377,8 @@ class SettingsActivity : AppCompatActivity() {
         var pickedStyle = styleValues.indexOf(prefs.replyStyle).coerceAtLeast(0)
         card2.addView(pills(styleLabels, pickedStyle) { pickedStyle = it })
         card2.addView(text(
-            "混合：每条角度不同，一条接观点、一条补充看法、一条追问或质疑。\n" +
+            "混合：多条时角度不同——一条接观点、一条补充看法、一条追问或质疑；" +
+                "帖子页只有一条，就按最有把握的那个角度写。\n" +
                 "克制友好、有观点、幽默玩梗三种是统一基调。评论语言跟随原帖。",
             11f, sub))
 
