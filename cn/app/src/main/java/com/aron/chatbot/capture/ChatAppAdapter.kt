@@ -579,7 +579,12 @@ class XAdapter : ChatAppAdapter {
         // 那个会随时间变，拿整行当会话标题的话，同一条帖子每次读出来都像换了个人，
         // 会话令牌跟着作废，缓存也命中不了——表现就是「一直重新生成」。
         val handle = X_HANDLE.find(pick.author.orEmpty())?.value ?: pick.author
-        return ChatSnapshot(handle, listOf(Msg("other", pick.body)), kind = ChatKind.POST)
+        // titleAlias 带作者整行（"All-In @all_in_2026 · 2小时"）：标题收成 @handle
+        // 之后，用户按显示名写的白名单条目要还能匹配上。
+        return ChatSnapshot(
+            handle, listOf(Msg("other", pick.body)),
+            kind = ChatKind.POST, titleAlias = pick.author
+        )
     }
 
     private data class Row(val top: Int, val sender: String, val text: String)

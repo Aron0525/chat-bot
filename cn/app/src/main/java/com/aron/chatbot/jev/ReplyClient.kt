@@ -3,6 +3,7 @@ package com.aron.chatbot.jev
 import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Prefs
+import com.aron.chatbot.core.isFromX
 import com.aron.chatbot.core.kb.ChatContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,7 +35,9 @@ class ReplyClient(private val prefs: Prefs) {
         count: Int = 3,
         avoid: List<String> = emptyList()
     ): List<String> {
-        val fromX = snapshot.sourcePkg == X_PKG
+        // 推特 / 其他 两个模式的分界：判据带 kind 兜底（见 ChatModels.isFromX），
+        // 忘打 sourcePkg 的路径也退不回聊天那套提示词。
+        val fromX = snapshot.isFromX
         // 推特帖子页：一个帖子只要一条回复，候选条数设置对它不生效。
         val isPost = fromX && snapshot.kind == ChatKind.POST
         val n = if (isPost) 1 else count.coerceIn(1, 3)

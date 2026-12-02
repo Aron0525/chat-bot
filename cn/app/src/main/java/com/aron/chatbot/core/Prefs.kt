@@ -288,11 +288,15 @@ class Prefs(context: Context, prefsName: String = PREFS_MAIN) {
         return "${base.trimEnd('/')}/chat/completions"
     }
 
-    fun isAllowed(title: String?): Boolean {
+    /**
+     * 白名单匹配。[titles] 传这个会话的所有叫法（推特帖子页 = @handle 标题 +
+     * 作者整行别名），任意一个命中就算在白名单里——帖子页标题收成 @handle 之后，
+     * 用户按显示名写的白名单条目不能因此失配。
+     */
+    fun isAllowed(vararg titles: String?): Boolean {
         val wl = whitelist
         if (wl.isEmpty()) return true
-        if (title == null) return false
-        return wl.any { title.contains(it) }
+        return titles.any { t -> t != null && wl.any { t.contains(it) } }
     }
 
     /** Readiness gate: the judge route is the one that must be configured. */

@@ -48,7 +48,9 @@ data class ChatSnapshot(
     /** 这份快照从哪个 App 读来的；提示词要按 App 分流时用（推特走评论那套）。 */
     val sourcePkg: String? = null,
     /** 这一屏的形态：对话 / 推特私信 / 推特帖子页。默认按对话处理。 */
-    val kind: ChatKind = ChatKind.CHAT
+    val kind: ChatKind = ChatKind.CHAT,
+    /** 标题的别名（帖子页 = 作者整行）。只给白名单匹配用，不参与会话身份。 */
+    val titleAlias: String? = null
 ) {
     val latestFrom: String? get() = messages.lastOrNull()?.side
 
@@ -59,6 +61,17 @@ data class ChatSnapshot(
     /** 这个快照来自哪个 App；提示词按 App 分流时用。 */
     fun withSource(pkg: String?): ChatSnapshot = copy(sourcePkg = pkg)
 }
+
+/**
+ * 这份快照是不是推特的（帖子页 / 私信）。推特那套提示词、直填、无记忆的规则
+ * 都以它为界——「推特」和「其他」两个模式的分界线就是这里。
+ *
+ * 判据有两条，满足一条就算：来源包名是推特（正常路径 [withSource] 打的标），
+ * 或者形态不是普通对话（只有推特适配器会产出 POST / DM）。第二条是兜底：
+ * 任何路径忘了打 sourcePkg，推特也不会整个退化成聊天那套。
+ */
+val ChatSnapshot.isFromX: Boolean
+    get() = sourcePkg == X_PACKAGE || kind != ChatKind.CHAT
 
 /**
  * 「这一屏是推特的哪一页」，只推特需要，其他 App 返回 null。

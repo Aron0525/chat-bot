@@ -3,15 +3,17 @@ package com.aron.core
 import com.aron.chatbot.core.ChatKind
 import com.aron.chatbot.core.ChatSnapshot
 import com.aron.chatbot.core.Msg
+import com.aron.chatbot.core.isFromX
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 提示词按 App 分流的地基：ChatSnapshot.withSource 打的来源标记。
- * 推特（只看推特 / 一键直填）走 CommentPrompts、「其他」App 走聊天版，
- * 全靠 sourcePkg == "com.twitter.android" 这个判断——标记丢了，
- * 推特就会一直吃聊天版（只看最后一句那套）。锁住打标行为防回归。
+ * 推特 / 其他 两个模式分界的地基：ChatSnapshot.withSource 打的来源标记
+ * 和 isFromX 判据。推特走 CommentPrompts、其他 App 走聊天版，直填也只在
+ * 推特上生效——判据错了推特就整个退化成聊天那套。锁住打标和判据防回归。
  */
 class ChatSnapshotSourceTest {
 
@@ -48,5 +50,29 @@ class ChatSnapshotSourceTest {
     @Test
     fun defaultKindIsConversation() {
         assertEquals(ChatKind.CHAT, ChatSnapshot(null, emptyList()).kind)
+    }
+
+    @Test
+    fun isFromXNeedsEitherThePackageOrAnXScreenKind() {
+        // 正常路径：captureNow 打了来源标
+        assertTrue(ChatSnapshot(null, emptyList()).withSource("com.twitter.android").isFromX)
+        // 兜底路径：来源标丢了，但形态是推特适配器产的 POST / DM
+        assertTrue(ChatSnapshot(null, emptyList(), kind = ChatKind.POST).isFromX)
+        assertTrue(ChatSnapshot(null, emptyList(), kind = ChatKind.DM).isFromX)
+        // 其他 App：普通对话 +别家包名，两条都不占
+        assertFalse(ChatSnapshot(null, emptyList()).isFromX)
+        assertFalse(ChatSnapshot(null, emptyList()).withSource("com.tencent.mobileqq").isFromX)
+    }
+
+    @Test
+    fun titleAliasIsCarriedButStaysOutOfTheSignature() {
+        // 别名只给白名单匹配：作者行里的相对时间会变，绝不能进会话身份
+        val snap = ChatSnapshot(
+            "@all_in_2026", listOf(Msg("other", "帖子正文")),
+            kind = ChatKind.POST, titleAlias = "All-In @all_in_2026 · 2小时"
+        )
+        assertEquals("All-In @all_in_2026 · 2小时", snap.titleAlias)
+        assertEquals("@all_in_2026|帖子正文".substringBefore('|'), snap.title)
+        assertEquals("other:帖子正文", snap.signature())
     }
 }

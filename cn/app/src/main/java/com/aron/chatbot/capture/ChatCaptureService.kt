@@ -23,6 +23,7 @@ import com.aron.chatbot.core.Prefs
 import com.aron.chatbot.core.QuickFillSession
 import com.aron.chatbot.core.RankedReply
 import com.aron.chatbot.core.X_PACKAGE
+import com.aron.chatbot.core.isFromX
 import com.aron.chatbot.core.xPageKey
 import com.aron.chatbot.core.kb.ContextBuilder
 import com.aron.chatbot.core.kb.KbStore
@@ -270,7 +271,7 @@ open class ChatCaptureService : AccessibilityService() {
         // freshly rendered candidates (seen on QQ). Identity checks apply
         // only when we actually got a reading.
         if (live != null && (!live.sameConversation(token.target) ||
-            !prefs.isAllowed(currentSnapshot?.title ?: live.title))) {
+            !prefs.isAllowed(currentSnapshot?.title ?: live.title, currentSnapshot?.titleAlias))) {
             leaveConversation()
             // 推特直填只有这一颗球：页面换了也不能把球收走，否则用户没东西可点，
             // 只能退出重进。球留着，标成「认得出」，下次点按新页面重新写。
@@ -483,7 +484,7 @@ open class ChatCaptureService : AccessibilityService() {
         // 连 pendingSnapshot（真正进分析的那份）也必须带着它。
         val snapshot = rawSnapshot.withSource(pkg)
         if (!snapshot.title.isNullOrBlank()) lastKnownTitle = snapshot.title
-        if (!prefs.isAllowed(snapshot.title)) {
+        if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             // 以前这里是静默 hide()：面板凭空消失，用户只会以为 App 坏了。
             // 现在球留着并标成认不出，点一下就说清「不在白名单」。
             noWhitelistNotice()
@@ -691,7 +692,7 @@ open class ChatCaptureService : AccessibilityService() {
                     } else {
                         "这一屏不像聊天窗口（可能是列表页、设置页），请进到具体对话里"
                     }
-                    !prefs.isAllowed(snap.title) -> "这个会话不在白名单里，去设置里加上它的标题"
+                    !prefs.isAllowed(snap.title, snap.titleAlias) -> "这个会话不在白名单里，去设置里加上它的标题"
                     snap.messages.isEmpty() -> "在聊天里，但读不到消息文字（可能要开 OCR 兜底）"
                     else -> "刚刚没读到，稍微动一下屏幕再试"
                 }
@@ -725,10 +726,14 @@ open class ChatCaptureService : AccessibilityService() {
         val target = targetFor(root) ?: return null
         observeTarget(target)
         overlay?.setApp(pkg)
-        currentSnapshot = snapshot.withSource(pkg)
+        // withSource 是 copy()：必须把打好标的那份返回出去。以前这里返回原始对象，
+        // sourcePkg 是 null，下游「是不是推特」全判错——直填变卡片、提示词走聊天
+        // 那套、密钥检查也走错分支，推特模式等于整体失效。
+        val tagged = snapshot.withSource(pkg)
+        currentSnapshot = tagged
         activePkg = pkg
-        if (!snapshot.title.isNullOrBlank()) lastKnownTitle = snapshot.title
-        return snapshot
+        if (!tagged.title.isNullOrBlank()) lastKnownTitle = tagged.title
+        return tagged
     }
 
     /** 手动入口：先抓，抓不到给人话；抓到就按当前模式走。 */
@@ -743,7 +748,7 @@ open class ChatCaptureService : AccessibilityService() {
             return
         }
         markReadable(true)
-        if (!prefs.isAllowed(snapshot.title)) {
+        if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             markReadable(false, "这个会话不在白名单里，去设置里加上它的标题")
             noWhitelistNotice()
             return
@@ -777,7 +782,7 @@ open class ChatCaptureService : AccessibilityService() {
     }
 
     private fun dispatchTap(snapshot: ChatSnapshot?) {
-        if (quickMode && snapshot?.sourcePkg == X_PKG) quickTap(snapshot) else analyzeOnDemand(snapshot)
+        if (quickMode && snapshot?.isFromX == true) quickTap(snapshot) else analyzeOnDemand(snapshot)
     }
 
     /**
@@ -799,7 +804,7 @@ open class ChatCaptureService : AccessibilityService() {
             explainUnreadable()
             return
         }
-        if (!prefs.isAllowed(snapshot.title)) {
+        if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             markReadable(false, "这个会话不在白名单里，去设置里加上它的标题")
             noWhitelistNotice()
             return
@@ -852,7 +857,7 @@ open class ChatCaptureService : AccessibilityService() {
             explainUnreadable()
             return
         }
-        if (snapshot.sourcePkg != X_PKG) { overlay?.toast("换一条只在推特上生效"); return }
+        if (!snapshot.isFromX) { overlay?.toast("换一条只在推特上生效"); return }
         val avoid = QuickFillSession.all()
         QuickFillSession.clear()
         pendingSnapshot = snapshot
@@ -993,7 +998,7 @@ open class ChatCaptureService : AccessibilityService() {
             quickAnalysisPending = false
             return
         }
-        val fromX = snapshot.sourcePkg == X_PKG
+        val fromX = snapshot.isFromX
         val quickX = quick != null && fromX
         val previous = session.token() ?: run {
             quickAnalysisPending = false
@@ -1301,7 +1306,7 @@ open class ChatCaptureService : AccessibilityService() {
             if (manual) overlay?.showError("这一屏没认出文字")
             return
         }
-        if (!prefs.isAllowed(snapshot.title)) {
+        if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             leaveConversation()
             markReadable(false, "这个会话不在白名单里，去设置里加上它的标题")
             overlay?.showIdle(null)
