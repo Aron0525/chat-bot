@@ -67,4 +67,19 @@ class XPageKeyTest {
         assertNull(xPageKey("com.tencent.mobileqq", ChatSnapshot("Alice", listOf(Msg("other", "hi")))))
         assertNull(xPageKey(null, ChatSnapshot("Alice", listOf(Msg("other", "hi")))))
     }
+
+    @Test
+    fun theFeedIsItsOwnPage() {
+        // 主页没有回复对象，但它得有个身份：从主页点进帖子时页面一定会变，
+        // 不会沿用主页那一轮的令牌和候选。
+        val feed = ChatSnapshot("主页", emptyList(), sourcePkg = X_PACKAGE, kind = ChatKind.FEED)
+        assertEquals("feed", xPageKey(X_PACKAGE, feed))
+    }
+
+    @Test
+    fun openingAPostFromTheFeedIsADifferentPage() {
+        val feed = ChatSnapshot("主页", emptyList(), sourcePkg = X_PACKAGE, kind = ChatKind.FEED)
+        val post = post("@same_author", "远程办公的效率取决于团队怎么协作。")
+        assertNotEquals(xPageKey(X_PACKAGE, feed), xPageKey(X_PACKAGE, post))
+    }
 }

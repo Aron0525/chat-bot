@@ -14,11 +14,15 @@ data class Msg(val side: String, val text: String)
  * [CHAT] 和 [DM] 是对话：回复要接住对方的话，看最近几条。
  * [POST] 是推特的帖子详情页：上面一条帖子，下面是别人的回复——回复只依据
  * 帖子正文写一条，评论区不看（那是别人的话，不是要回的对象）。
+ * [FEED] 是推特的主页 / 列表页（一屏好几条帖子、混着别人的回复，没有回复框）。
+ * 这里不生成回复：用户点进某条帖子才有回复框，那才是要回的地方。
+ * 认出来是主页，是为了不把它当「读不到内容」报错，点球时说清往哪走。
  */
 enum class ChatKind {
     CHAT,
     DM,
-    POST
+    POST,
+    FEED
 }
 
 /**
@@ -87,6 +91,10 @@ val ChatSnapshot.isFromX: Boolean
  */
 fun xPageKey(pkg: String?, snapshot: ChatSnapshot): String? {
     if (pkg != X_PACKAGE) return null
+    // 主页 / 列表页自己就是一个身份：它没有回复框，也不生成回复。
+    // 单独给它一个 key，是为了从主页点进帖子时页面身份一定会变，
+    // 不会沿用主页那一轮的令牌和候选。
+    if (snapshot.kind == ChatKind.FEED) return "feed"
     if (snapshot.kind != ChatKind.POST) return "dm|" + (snapshot.title ?: "")
     val head = snapshot.messages.firstOrNull()?.text.orEmpty()
         .filterNot { it.isWhitespace() }

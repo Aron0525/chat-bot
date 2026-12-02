@@ -484,6 +484,16 @@ open class ChatCaptureService : AccessibilityService() {
         // 连 pendingSnapshot（真正进分析的那份）也必须带着它。
         val snapshot = rawSnapshot.withSource(pkg)
         if (!snapshot.title.isNullOrBlank()) lastKnownTitle = snapshot.title
+        // 推特主页 / 列表页：这一屏是认得出的，但这里没有可回的对象——
+        // 回复框在帖子里面。不收球、不分析、不 OCR、不查白名单（标题是「主页」），
+        // 点球时给一句「点进帖子再回」，而不是报「读不到内容」。
+        if (snapshot.kind == ChatKind.FEED) {
+            currentSnapshot = snapshot
+            QuickFillSession.clear()
+            markReadable(true)
+            overlay?.showIdle(null)
+            return
+        }
         if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             // 以前这里是静默 hide()：面板凭空消失，用户只会以为 App 坏了。
             // 现在球留着并标成认不出，点一下就说清「不在白名单」。
@@ -687,6 +697,7 @@ open class ChatCaptureService : AccessibilityService() {
                 val adapter = adapters[pkgs]
                 val snap = adapter?.extract(root!!, resources)
                 when {
+                    snap?.kind == ChatKind.FEED -> "这是推特主页，这里不写回复；点进一条帖子再点球"
                     snap == null -> if (pkgs == X_PKG) {
                         "这一屏读不到内容：帖子页把帖子滑回顶部，私信要点进具体对话再点"
                     } else {
@@ -747,6 +758,7 @@ open class ChatCaptureService : AccessibilityService() {
             explainUnreadable()
             return
         }
+        if (snapshot.kind == ChatKind.FEED) { notifyFeedPage(); return }
         markReadable(true)
         if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             markReadable(false, "这个会话不在白名单里，去设置里加上它的标题")
@@ -782,7 +794,16 @@ open class ChatCaptureService : AccessibilityService() {
     }
 
     private fun dispatchTap(snapshot: ChatSnapshot?) {
+        // 主页 / 列表页：认得出，但没有可回的对象。写回复要进帖子，那里才有回复框。
+        // 这里既不请求模型，也不要退成「读不到内容」——直接指路。
+        if (snapshot?.kind == ChatKind.FEED) { notifyFeedPage(); return }
         if (quickMode && snapshot?.isFromX == true) quickTap(snapshot) else analyzeOnDemand(snapshot)
+    }
+
+    /** 主页 / 列表页点球（或点了菜单里的分析）：一句话说清往哪走，不请求模型。 */
+    private fun notifyFeedPage() {
+        markReadable(true)
+        overlay?.toast("这是推特主页，这里不写回复；点进一条帖子再点球")
     }
 
     /**
@@ -804,6 +825,7 @@ open class ChatCaptureService : AccessibilityService() {
             explainUnreadable()
             return
         }
+        if (snapshot.kind == ChatKind.FEED) { notifyFeedPage(); return }
         if (!prefs.isAllowed(snapshot.title, snapshot.titleAlias)) {
             markReadable(false, "这个会话不在白名单里，去设置里加上它的标题")
             noWhitelistNotice()
@@ -858,6 +880,8 @@ open class ChatCaptureService : AccessibilityService() {
             return
         }
         if (!snapshot.isFromX) { overlay?.toast("换一条只在推特上生效"); return }
+        // 主页没有回复对象，「换一条」在这里没有意义——指回帖子页去。
+        if (snapshot.kind == ChatKind.FEED) { notifyFeedPage(); return }
         val avoid = QuickFillSession.all()
         QuickFillSession.clear()
         pendingSnapshot = snapshot

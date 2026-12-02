@@ -372,6 +372,39 @@ private fun looksLikePostBody(text: String): Boolean {
     return true
 }
 
+/** 主页 / 列表页在会话里的名字（只用于显示和身份，不参与白名单匹配）。 */
+private const val X_FEED_TITLE = "主页"
+
+/**
+ * 这一屏像不像推特的主页 / 列表页。
+ *
+ * 判据是「至少两行作者行」：短、带 @handle、不是私信列表那种
+ * 「名字, @handle, 预览…」的形状（那种带 ", @"，是消息列表不走这里）。
+ * 主页一屏通常两到四条帖子，每条都有自己的作者行；帖子详情页和私信
+ * 都不满足——详情页有底部的回复框，私信是「谁：正文」的行。
+ */
+internal fun looksLikeFeed(items: List<PostText>): Boolean {
+    val authors = items.count {
+        val t = it.text.trim()
+        t.length <= 64 &&
+            X_HANDLE.containsMatchIn(t) &&
+            // 纯 @handle 不算作者行：私信列表如果把手柄单独放在一列，
+            // 那一列不该让整屏被认成主页。作者行是「名字 @handle · 时间」。
+            !X_HANDLE.matches(t) &&
+            !t.contains(", @")
+    }
+    return authors >= 2
+}
+
+/**
+ * 主页快照：认出来了，但没有可回的对象——回复框在帖子里面。
+ * 返回 null = 这一屏连主页都不像，交回上层判「认不出」。
+ */
+private fun feedSnapshot(items: List<PostText>): ChatSnapshot? {
+    if (!looksLikeFeed(items)) return null
+    return ChatSnapshot(X_FEED_TITLE, emptyList(), kind = ChatKind.FEED)
+}
+
 /**
  * 推特自己的 Grok 面板文案（入口按钮、回答、加载中的提示）。
  *
@@ -445,6 +478,12 @@ private fun parseXDesc(desc: String): Pair<String, String>? {
  * "sender：body" rows at all, so it is read by [extractPost]: only the post
  * itself — the author and the body above the reply box — and never the replies.
  * The user replies to the post, not to the comment section.
+ *
+ * **Feed** (主页 / profile lists): several posts — and other people's replies
+ * mixed in — with NO reply box anywhere on screen. There is nothing to reply to
+ * here: the reply box lives inside each post. It is still recognised, as a
+ * [ChatKind.FEED] snapshot, so the ball can say "点进帖子再回" instead of
+ * reporting the screen as unreadable.
  *
  * Every screen runs under the same MainActivity, so "which one is this" can
  * only be answered by the tree. A DM thread has "sender：body" rows; the DM list
@@ -521,9 +560,11 @@ class XAdapter : ChatAppAdapter {
             return ChatSnapshot(title, msgs, kind = ChatKind.DM)
         }
 
-        // 不是私信，再试帖子详情页。挂着「私信」占位的新会话不走这条路：
-        // 那一屏没有「谁：正文」的行，名字栏里也没有 @handle，帖子规则本来也认不出。
-        if (!hasDmLabel) extractPost(root, res)?.let { return it }
+        // 不是私信，再试帖子详情页 / 主页。新会话挂着「私信」占位也照样走一遍：
+        // 那屏没有 @handle，帖子规则本来也认不出，会落到下面的空会话分支。
+        // 以前这里用 hasDmLabel 挡住，是为了不让占位页被当成帖子；现在帖子规则
+        // 还多了一条「主页」分支，这个门再留着，主页（底部导航也带「私信」）就进不去了。
+        extractPost(root, res)?.let { return it }
 
         // A chat window needs BOTH an input box AND something that only a
         // thread has: an actual message-row shape, or the "私信" placeholder an
@@ -573,8 +614,17 @@ class XAdapter : ChatAppAdapter {
             }
             for (i in node.childCount - 1 downTo 0) node.getChild(i)?.let { stack.addLast(it) }
         }
-        if (!hasReplyBox) return null
-        val pick = pickPost(items, replyBoxTop, height) ?: return null
+        // 没有回复框：要么是主页 / 列表页（一屏好几条帖子，混着别人的回复），
+        // 要么是别的什么页。主页要认出来——它不生成回复，但不能被当成「读不到内容」
+        // 报错，点球时说清「点进帖子再回」。
+        if (!hasReplyBox) return feedSnapshot(items)
+        val pick = pickPost(items, replyBoxTop, height)
+        if (pick == null) {
+            // 有输入框但贴着屏幕顶部：那是主页顶上的搜索框，不是帖子页的回复框，
+            // 按主页再认一次（帖子页的回复框永远在底部）。
+            if (replyBoxTop < height * 0.4) return feedSnapshot(items)
+            return null
+        }
         // 标题只留 @handle。作者名那一行通常还挂着相对时间（"All-In @all_in_2026 · 2小时"），
         // 那个会随时间变，拿整行当会话标题的话，同一条帖子每次读出来都像换了个人，
         // 会话令牌跟着作废，缓存也命中不了——表现就是「一直重新生成」。

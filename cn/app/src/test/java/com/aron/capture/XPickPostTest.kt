@@ -158,4 +158,51 @@ class XPickPostTest {
         val pick = pickPost(items, replyBoxTop = 900, screenHeight = h)
         assertEquals("Grok 4 这次的长上下文确实好用，价格也算克制。", pick?.body)
     }
+
+    // ---- 主页 / 列表页：认得出，但不在这里写回复 ----
+
+    @Test
+    fun aTimelineWithSeveralPostsIsAFeed() {
+        val items = listOf(
+            PostText(300, "In The Flesh @InTheFleshAI · 2小时"),
+            PostText(360, "远程办公的效率取决于团队怎么协作，工具只是放大器。"),
+            PostText(900, "Elon Musk @elonmusk · 4小时"),
+            PostText(960, "顺便说一句，家里养猫的人应该都懂这种效率。"),
+            PostText(1500, "Sam Altman @sama · 5小时"),
+            PostText(1560, "这条是转来的，原帖作者说得挺清楚。")
+        )
+        assertTrue(looksLikeFeed(items))
+    }
+
+    @Test
+    fun aSinglePostWithoutAReplyBoxIsNotAFeed() {
+        // 帖子详情页在路上（回复框还没进树）时只有一行作者，不能当成主页。
+        val items = listOf(
+            PostText(300, "In The Flesh @InTheFleshAI · 2小时"),
+            PostText(360, "远程办公的效率取决于团队怎么协作，工具只是放大器。")
+        )
+        assertFalse(looksLikeFeed(items))
+    }
+
+    @Test
+    fun aDmListIsNotAFeed() {
+        // 私信列表的每一行是「名字, @handle, 预览…」，不是作者行。
+        val items = listOf(
+            PostText(300, "All-In, @all_in_2026, 你这个说的就是那…"),
+            PostText(500, "Sam, @sam_2026, 明天那件事定了吗"),
+            PostText(700, "Kai, @kai_dev, 我先把方案发你")
+        )
+        assertFalse(looksLikeFeed(items))
+    }
+
+    @Test
+    fun aBareHandleColumnIsNotAnAuthorLine() {
+        // 私信列表如果把手柄单独放一列，那一列不该让整屏被认成主页。
+        val items = listOf(
+            PostText(300, "All-In, @all_in_2026, 你这个说的就是那…"),
+            PostText(340, "@all_in_2026"),
+            PostText(380, "@sam_2026")
+        )
+        assertFalse(looksLikeFeed(items))
+    }
 }
