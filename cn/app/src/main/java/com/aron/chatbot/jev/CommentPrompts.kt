@@ -39,23 +39,22 @@ object CommentPrompts {
         STYLES.firstOrNull { it.first == value }?.third ?: STYLES[0].third
 
     /**
-     * system 提示词。结构对齐 [ReplyClient] 的聊天版：先定身份，
-     * 再说每条的差异要求，再说每条必须做到的两件事，最后给格式与禁止项。
+     * system 提示词。结构对齐聊天版：先定身份，再说每条的差异要求，
+     * 再说每条必须做到的两件事，最后给格式与禁止项。
+     *
+     * 正文在 [PromptCatalog.X_DM]（设置里可改），这里只负责算两个占位符。
      */
-    fun system(style: String, n: Int): String {
-        val countRule = if (n > 1) styleNote(style) else "给出最自然、最像真人会说的一条。"
-        return "你是一个评论回复助手，负责根据整个页面的内容（帖子正文和屏幕上的回复，或整段对话）来分析并写出可以公开发表的评论。" +
-            "$countRule" +
-            "每条评论必须做两件事：第一，对内容有具体回应——提到它说的那个点、那个例子或它的立场，" +
-            "不能是放之四海皆准的空话；第二，表达你自己的观点，赞同、补充、质疑、举例、提醒都行，" +
-            "不要只是把原文换个说法复述一遍。" +
-            "语言跟随原文：原文是英文就用自然的英文评论，是中文就用中文评论。" +
-            "每条不超过 40 字（英文不超过 30 个单词），口语，像真人在评论区说话。" +
-            "不要客套话（如“说得好”“学习了”“感谢分享”），不要堆表情符号，不要加话题标签，" +
-            "不要 @ 任何人，不要编造数据或事实。" +
-            "只输出一个 JSON 数组，含且仅含 $n 条评论文本。" +
-            "不要解释，不要加引号以外的内容，直接输出 JSON 数组。"
-    }
+    fun system(style: String, n: Int): String = PromptStore.render(
+        PromptCatalog.X_DM,
+        mapOf(
+            "count" to n.toString(),
+            "count_rule" to countRule(style, n)
+        )
+    )
+
+    /** 多条时是风格说明，只出一条时换成「给最自然的一条」，否则模型会硬凑角度。 */
+    private fun countRule(style: String, n: Int): String =
+        if (n > 1) styleNote(style) else PromptCatalog.DM_SINGLE_RULE
 
     /**
      * user 提示词。整页内容都给出来——主内容（帖子正文 / 对话开头）放最前面并
@@ -91,21 +90,17 @@ object CommentPrompts {
      * 和 [system] 的差别是产品要求，不是措辞偏好：
      * 1. 只依据帖子正文——评论区那些回复是别人的话，不是要回的对象；
      * 2. 只写一条——一个帖子一条回复，不做多角度候选。
+     *
+     * 正文在 [PromptCatalog.X_POST]（设置里可改），这里只负责算风格占位符。
      */
-    fun postSystem(style: String): String =
-        "你是一个推特评论助手。用户给你一条帖子的正文，你要为它写一条可以直接发出去的评论。" +
-            (if (style == STYLE_ALL) "写得像真人随手回一句，不要为了凑效果刻意加戏。" else styleNote(style)) +
-            "这条评论必须做两件事：第一，对帖子的具体内容有回应——提到它讲的那件事、那个例子或那个立场，" +
-            "不能是放之四海皆准的空话；第二，表达你自己的观点，赞同、补充、质疑、举例、提醒都行，" +
-            "不要只是把原文换个说法复述一遍。" +
-            "只依据这条帖子本身：不要考虑评论区里别人已经说了什么，不要假装知道帖子以外的事，" +
-            "不要编造数据或事实。" +
-            "语言跟随原文：原文是英文就用自然的英文评论，是中文就用中文评论。" +
-            "只写一条，不超过 40 字（英文不超过 30 个单词），口语。" +
-            "不要客套话（如“说得好”“学习了”“感谢分享”），不要堆表情符号，不要加话题标签，" +
-            "不要 @ 任何人。" +
-            "只输出一个 JSON 数组，含且仅含 1 条评论文本。" +
-            "不要解释，不要加引号以外的内容，直接输出 JSON 数组。"
+    fun postSystem(style: String): String = PromptStore.render(
+        PromptCatalog.X_POST,
+        mapOf("style" to postStyleNote(style))
+    )
+
+    /** 混合风格只给一句轻描述；其余三种把基调说明整段塞进去。 */
+    private fun postStyleNote(style: String): String =
+        if (style == STYLE_ALL) PromptCatalog.POST_STYLE_ALL else styleNote(style)
 
     /**
      * 帖子页的 user 提示词。只给帖子正文（和作者），评论区一个字都不带——

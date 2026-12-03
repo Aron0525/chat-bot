@@ -28,7 +28,7 @@ class JudgeClient(private val prefs: Prefs) {
         return try {
             val answers = postDecisions(
                 snapshot, relationship, ctx,
-                JevQuestions.judge()
+                questions()
             )
             Analysis(
                 trueIntent = parseChoice(answers.optJSONObject("true_intent")),
@@ -45,6 +45,23 @@ class JudgeClient(private val prefs: Prefs) {
             Log.w(TAG, "judge failed: ${e.message}")
             Analysis(null, null, null, null, null, null, null, emptyList(),
                 System.currentTimeMillis() - start, error = e.message ?: "判断接口请求失败")
+        }
+    }
+
+    /**
+     * 判断问题集：设置里改过就用改过的，没改或改坏了用默认那套。
+     *
+     * 存的是整段 JSON，用户可能在手机上拼错一个括号。解析失败时退默认而不是
+     * 抛出去——判断挂掉会让整个分析链路一起哑火，代价比「改的词没生效」大得多。
+     */
+    private fun questions(): JSONObject {
+        val raw = PromptStore.override(PromptCatalog.JUDGE_QUESTIONS)
+            ?: return JevQuestions.judge()
+        return try {
+            JSONObject(raw).takeIf { it.length() > 0 } ?: JevQuestions.judge()
+        } catch (e: Exception) {
+            Log.w(TAG, "judge questions override unreadable, using default: ${e.message}")
+            JevQuestions.judge()
         }
     }
 

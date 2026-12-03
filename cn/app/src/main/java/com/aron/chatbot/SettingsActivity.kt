@@ -27,6 +27,7 @@ import com.aron.chatbot.core.Prefs
 import com.aron.chatbot.core.kb.KbSelfCheck
 import com.aron.chatbot.core.kb.KbStore
 import com.aron.chatbot.jev.JudgeClient
+import com.aron.chatbot.jev.PromptStore
 import com.aron.chatbot.jev.ReplyClient
 import com.aron.chatbot.jev.VisionClient
 import com.aron.chatbot.update.UpdateCenter
@@ -50,6 +51,9 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 「检查更新」按钮，状态一变就改它的文案（检查中/有新版本/下载中/已下载）。 */
     private lateinit var checkUpdateBtn: TextView
+
+    /** 提示词卡片的说明文字（改过几条）；从编辑页回来时要重新算一次。 */
+    private lateinit var promptSummary: TextView
 
     /** 更新对话框（手动模式：用户点了才详细反馈）。 */
     private var updateDialogs: UpdateDialogs? = null
@@ -433,6 +437,18 @@ class SettingsActivity : AppCompatActivity() {
         card2.addView(kbResult)
         root.addView(card2)
 
+        // =================== 提示词 ===================
+        // 真正发给模型的文本都在这里，可以看全文、改、恢复默认。
+        root.addView(section("提示词"))
+        val promptCard = card()
+        promptCard.addView(cardTitle("提示词"))
+        promptSummary = text("", 12f, sub)
+        promptCard.addView(promptSummary)
+        promptCard.addView(cardBtn("查看与编辑提示词") {
+            startActivity(android.content.Intent(this, PromptActivity::class.java))
+        })
+        root.addView(promptCard)
+
         // =================== 外观 ===================
         root.addView(section("外观"))
         val card3 = card()
@@ -772,6 +788,22 @@ class SettingsActivity : AppCompatActivity() {
                 btn.text = "检查失败，点这里重试"; btn.setTextColor(red)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPromptSummary()
+    }
+
+    /** 编辑页里改完回来，这里的「已修改 N 条」要跟着变。 */
+    private fun refreshPromptSummary() {
+        if (!::promptSummary.isInitialized) return
+        val n = PromptStore.customizedCount()
+        promptSummary.text = if (n == 0)
+            "现在跑的是出厂提示词。可以逐条查看全文、改掉、预览发送效果，改坏了随时恢复默认。"
+        else
+            "有 $n 条提示词被改过，正在按改过的版本运行。"
+        promptSummary.setTextColor(if (n == 0) sub else green)
     }
 
     override fun onDestroy() {

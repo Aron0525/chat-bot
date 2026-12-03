@@ -49,12 +49,15 @@ class ReplyClient(private val prefs: Prefs) {
         val sys = when {
             isPost -> CommentPrompts.postSystem(prefs.replyStyle)
             fromX -> CommentPrompts.system(prefs.replyStyle, n)
-            else ->
-                "你是即时通讯回复助手。只输出一个 JSON 数组，含且仅含 $n 条候选回复文本，" +
-                (if (n > 1) "各条策略要有区别（例如：一条稳妥承接、一条给具体行动或承诺、一条简短低姿态）。"
-                 else "给出最稳妥、最自然的一条。") +
-                "回复语言跟随对方最近一条消息：对方用英文就用自然的英文回复，用中文就用中文回复。" +
-                "每条不超过 40 字（英文不超过 30 个单词），口语、自然、像真人在聊天软件里发消息。不要解释，不要加引号以外的内容，直接输出 JSON 数组。"
+            // 正文在 PromptCatalog.CHAT_REPLY，设置里可以整段改掉。
+            else -> PromptStore.render(
+                PromptCatalog.CHAT_REPLY,
+                mapOf(
+                    "count" to n.toString(),
+                    "diversity" to if (n > 1) PromptCatalog.CHAT_DIVERSITY_MULTI
+                    else PromptCatalog.CHAT_DIVERSITY_SINGLE
+                )
+            )
         }
         val user = when {
             // 帖子页只给帖子正文：评论区不给（那是别人的话），也不拼知识库
@@ -112,8 +115,7 @@ class ReplyClient(private val prefs: Prefs) {
     /** Condense a block of text (used by the D-stage contact auto-summary). */
     fun summarize(text: String): String {
         if (text.isBlank()) return ""
-        val sys = "你是中文摘要助手。把给到的聊天记录压缩成不超过 120 字的第三人称要点摘要，" +
-            "只保留事实、偏好、承诺和待办，不要评论，不要编造。直接输出摘要正文。"
+        val sys = PromptStore.render(PromptCatalog.CHAT_SUMMARY, emptyMap())
         return chat(sys, text, temperature = 0.2).trim()
     }
 
