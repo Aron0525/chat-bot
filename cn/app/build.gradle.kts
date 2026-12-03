@@ -23,8 +23,8 @@ android {
         applicationId = "com.aron.chatbot"
         minSdk = 30
         targetSdk = 35
-    versionCode = 9
-    versionName = "1.7"
+    versionCode = 10
+    versionName = "1.8"
 
         // ML Kit's bundled Chinese recognizer ships native libs for every ABI.
         // The target phone (and every phone this can run on: minSdk 30) is

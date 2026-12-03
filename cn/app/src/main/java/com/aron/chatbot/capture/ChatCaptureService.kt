@@ -863,10 +863,11 @@ open class ChatCaptureService : AccessibilityService() {
     }
 
     /**
-     * 长按球 → 「换一条回复」。同一个页面重写一条，旧的那条作为「别重复」的参考。
+     * 长按球菜单的「换一条回复」和球旁的「↻」小钮都走这里。同一个页面重写一条，
+     * 旧的那条作为「别重复」的参考。
      *
-     * 这是推特直填里唯一会为「同一页」再请求一次模型的动作：点球本身永远不重写，
-     * 所以想要不同的一条得自己长按——反过来说，模型不会再自己一直写下去。
+     * 这是推特直填里会为「同一页」再请求一次模型的动作：点球本身永远不重写，
+     * 所以模型不会自己一直写下去，想换一条得用户主动点。
      */
     private fun redraftQuick() {
         if (!prefs.enabled) { overlay?.toast("助手已关闭"); return }
@@ -933,7 +934,7 @@ open class ChatCaptureService : AccessibilityService() {
         overlay?.setBubbleLabel(label(i, total))
         fillInput(
             token, text,
-            if (total <= 1) "已填入，发送是你点；要换一条长按球"
+            if (total <= 1) "已填入，发送是你点；要换一条点球旁的 ↻"
             else "已填入第 $i/$total 条，发送还是你点"
         )
     }

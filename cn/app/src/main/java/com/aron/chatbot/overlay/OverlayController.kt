@@ -172,6 +172,7 @@ class OverlayController(private val ctx: Context) {
         val params = lp ?: return
         if (m == Mode.BUBBLE) {
             r.addView(buildBubble())
+            r.addView(buildRedraftChip())
             params.x = if (prefs.bubbleX in 0..(screenW - dp(52))) prefs.bubbleX else dp(8)
             // 位置永远留在键盘上面：键盘一出来，下半截的触摸全归它，球停在那儿就点不动。
             val wanted = if (prefs.bubbleY >= 0) prefs.bubbleY else dp(150)
@@ -213,6 +214,7 @@ class OverlayController(private val ctx: Context) {
     private fun clearCardRefs() {
         cardView = null; riskPill = null; headText = null; statusText = null; chevron = null
         bodyScroll = null; body = null; expanded = false; waitLabels.clear()
+        redraftChip = null
     }
 
     // ---------------------------------------------------------------- bubble
@@ -228,6 +230,13 @@ class OverlayController(private val ctx: Context) {
     private var bubbleState: ReadState? = null
     /** 直填进度这类临时字样（如 `2/3`），有就盖掉默认的 CB / ?。 */
     private var bubbleLabel: String? = null
+
+    /**
+     * 「重新生成」小圆钮，贴在球右侧。点了等于长按菜单里的「换一条回复」——
+     * 同一页再请求一次模型，重写当前这条。只在直填模式的推特页出现，
+     * 其他页面（包括非直填模式）一律隐藏，避免误触。
+     */
+    private var redraftChip: TextView? = null
 
     private fun buildBubble(): View {
         val b = TextView(ctx).apply {
@@ -256,7 +265,11 @@ class OverlayController(private val ctx: Context) {
      * 换状态会顺带清掉临时进度字样。
      */
     fun setReadState(state: ReadState) {
-        if (bubbleState == state && bubbleLabel == null) return
+        if (bubbleState == state && bubbleLabel == null) {
+            // 状态没变也要刷新小钮：从推特页切到其他聊天页，两边都是蓝色 CB。
+            updateRedraftChip()
+            return
+        }
         bubbleState = state
         bubbleLabel = null
         applyBubbleState()
@@ -276,6 +289,31 @@ class OverlayController(private val ctx: Context) {
             shape = GradientDrawable.OVAL
             setColor(if (ok) COLOR_READY else COLOR_UNKNOWN)
         }
+        updateRedraftChip()
+    }
+
+    /** 球右侧的「↻」小圆钮：点击重新生成，可用的页面才显示。 */
+    private fun buildRedraftChip(): View {
+        val c = TextView(ctx).apply {
+            text = "↻"; setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            alpha = 0.85f
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(COLOR_READY) }
+            layoutParams = FrameLayout.LayoutParams(dp(36), dp(36)).apply {
+                leftMargin = dp(58); topMargin = dp(8)
+            }
+            visibility = View.GONE
+            setOnClickListener { onRedraft?.invoke() }
+        }
+        redraftChip = c
+        return c
+    }
+
+    /** 按当前页面决定「重新生成」小钮显不显示（直填模式 + 推特页）。 */
+    private fun updateRedraftChip() {
+        val c = redraftChip ?: return
+        val show = mode == Mode.BUBBLE && canRedraft?.invoke() == true
+        c.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     /** 认得出 / 认不出 + 原因。认不出时点球会把这句原因弹出来。 */
@@ -399,7 +437,7 @@ class OverlayController(private val ctx: Context) {
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = FrameLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = top }
         }
-        // 推特直填：点球只填不再请求模型，想要另一条走这里（唯一会重写同一页的入口）。
+        // 推特直填：点球只填不再请求模型，想要另一条走「↻」小钮或这里的「换一条回复」。
         if (canRedraft?.invoke() == true) {
             menu.addView(menuItem("换一条回复") { dismissMenu(); onRedraft?.invoke() })
         }
